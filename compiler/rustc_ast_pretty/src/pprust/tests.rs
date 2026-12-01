@@ -83,3 +83,25 @@ fn test_field_view() {
         assert_eq!(ty_str, "(/*DUMMY*/).{ milhouse, apu }");
     });
 }
+
+#[test]
+fn path_spacing_and_wrapping() {
+    use ast::token::IdentKind;
+    use ast::tokenstream::Spacing;
+    use rustc_span::Symbol;
+
+    create_default_session_globals_then(|| {
+        let id = |len| TokenKind::Ident(Symbol::intern(&"x".repeat(len)), IdentKind::Normal);
+        let sep = TokenKind::PathSep;
+        for len in 70..=80 {
+            for spacing in [Spacing::Alone, Spacing::Joint, Spacing::JointHidden] {
+                let tokens = TokenStream::new(
+                    [sep, id(1), sep, id(len)]
+                        .map(|kind| TokenTree::Token(Token::new(kind, DUMMY_SP), spacing))
+                        .to_vec(),
+                );
+                assert_eq!(tts_to_string(&tokens), State::new().tts_to_string(&tokens));
+            }
+        }
+    });
+}
