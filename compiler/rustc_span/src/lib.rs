@@ -1421,6 +1421,20 @@ rustc_index::newtype_index! {
 /// This trait is used to allow encoder specific encodings of certain types.
 /// It is similar to rustc_type_ir's TyEncoder.
 pub trait SpanEncoder: Encoder + Sized {
+    /// Called before materializing a lazy attribute token stream. An
+    /// encoder abandoning its result can skip this work by returning false.
+    fn should_encode_attr_tokens(&mut self) -> bool {
+        panic!("attempted to encode LazyAttrTokenStream")
+    }
+
+    /// Only unexpanded syntax can omit the AST node IDs.
+    #[inline]
+    fn encode_node_id(&mut self, id: u32) {
+        self.emit_u32(id);
+    }
+
+    /// Most decoders assign a fresh ID to each occurrence.
+    fn encode_attr_id(&mut self, _: AttrId) {}
     fn encode_span(&mut self, span: Span);
     fn encode_symbol(&mut self, sym: Symbol);
     fn encode_byte_symbol(&mut self, byte_sym: ByteSymbol);
@@ -1565,8 +1579,8 @@ impl<E: SpanEncoder> Encodable<E> for VisibilityDefId {
 }
 
 impl<E: SpanEncoder> Encodable<E> for AttrId {
-    fn encode(&self, _s: &mut E) {
-        // A fresh id will be generated when decoding
+    fn encode(&self, s: &mut E) {
+        s.encode_attr_id(*self);
     }
 }
 
@@ -1593,6 +1607,11 @@ pub trait BlobDecoder: Decoder {
 /// The place where this distinction is relevant is in `rustc_metadata` where metadata is decoded using either the
 /// `MetadataDecodeContext` or the `BlobDecodeContext`.
 pub trait SpanDecoder: BlobDecoder {
+    #[inline]
+    fn decode_node_id(&mut self) -> u32 {
+        self.read_u32()
+    }
+
     fn decode_span(&mut self) -> Span;
     fn decode_expn_id(&mut self) -> ExpnId;
     fn decode_syntax_context(&mut self) -> SyntaxContext;
