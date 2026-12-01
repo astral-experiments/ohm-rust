@@ -720,10 +720,6 @@ const FINITE_IMPL_RECEIVERS: &[SimplifiedType] = &[
     SimplifiedType::Ref(Mutability::Mut),
     SimplifiedType::Ptr(Mutability::Not),
     SimplifiedType::Ptr(Mutability::Mut),
-    SimplifiedType::Tuple(0),
-    SimplifiedType::Tuple(1),
-    SimplifiedType::Tuple(2),
-    SimplifiedType::Tuple(3),
 ];
 
 fn registered_def_id(tcx: TyCtxt<'_>, dep_node: DepNode) -> Option<DefId> {
@@ -738,7 +734,8 @@ fn recover_trait_impl_bucket(
     dep_node: DepNode,
     prev_index: SerializedDepNodeIndex,
 ) -> Option<(DefId, SimplifiedType)> {
-    let (trait_node, adt_node) = tcx.dep_graph.previous_trait_impl_inputs(dep_node, prev_index)?;
+    let (trait_node, receiver_node) =
+        tcx.dep_graph.previous_trait_impl_inputs(dep_node, prev_index)?;
     let trait_id = registered_def_id(tcx, trait_node)?;
     if tcx.def_kind(trait_id) != DefKind::Trait {
         return None;
@@ -747,17 +744,48 @@ fn recover_trait_impl_bucket(
         let key = (trait_id, receiver);
         (DepNode::construct(tcx, DepKind::non_blanket_trait_impls, &key) == dep_node).then_some(key)
     };
-    if let Some(adt_node) = adt_node {
-        let adt = registered_def_id(tcx, adt_node)?;
-        if !tcx.def_kind(adt).is_adt() {
-            return None;
-        }
-        matching_key(SimplifiedType::Adt(adt))
+    if let Some(receiver_node) = receiver_node {
+        let id = registered_def_id(tcx, receiver_node)?;
+        let receiver = match tcx.def_kind(id) {
+            kind if kind.is_adt() => SimplifiedType::Adt(id),
+            DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..) | DefKind::Closure => {
+                SimplifiedType::Closure(id)
+            }
+            _ => return None,
+        };
+        matching_key(receiver)
     } else {
-        let mut matches = FINITE_IMPL_RECEIVERS.iter().copied().filter_map(matching_key);
+        // Function pointers and tuples have no receiver definition. Try
+        // common arities, requiring the same unique, complete key match.
+        let by_arity =
+            (0..=12).flat_map(|n| [SimplifiedType::Tuple(n), SimplifiedType::Function(n)]);
+        let mut matches =
+            FINITE_IMPL_RECEIVERS.iter().copied().chain(by_arity).filter_map(matching_key);
         let key = matches.next()?;
         matches.next().is_none().then_some(key)
     }
+}
+
+pub(crate) fn force_associated_value(
+    tcx: TyCtxt<'_>,
+    dep_node: DepNode,
+    prev_index: SerializedDepNodeIndex,
+    _reader: Option<SerializedDepNodeIndex>,
+) -> bool {
+    let key = tcx.dep_graph.with_ignore(|| {
+        let input = tcx.dep_graph.previous_associated_value_item(dep_node, prev_index)?;
+        let item = registered_def_id(tcx, input)?;
+        let owner = tcx.opt_parent(item)?;
+        if !matches!(tcx.def_kind(owner), DefKind::Impl { .. } | DefKind::Trait) {
+            return None;
+        }
+        let key = (owner, tcx.opt_item_name(item)?);
+        (DepNode::construct(tcx, DepKind::associated_value, &key) == dep_node).then_some(key)
+    });
+    let Some(key) = key else { return false };
+    let query = &tcx.query_system.query_vtables.associated_value;
+    try_execute_query::<_, true>(query, tcx, DUMMY_SP, key, Some(dep_node));
+    true
 }
 
 pub(crate) fn force_trait_impl_bucket(

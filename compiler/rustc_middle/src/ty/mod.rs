@@ -50,7 +50,7 @@ use rustc_serialize::{Decodable, Encodable};
 use rustc_session::config::OptLevel;
 use rustc_span::def_id::{LocalModId, ModId};
 use rustc_span::hygiene::MacroKind;
-use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, Ident, Span, Symbol, bug};
+use rustc_span::{DUMMY_SP, ExpnId, ExpnKind, Ident, Span, Symbol, SyntaxContext, bug};
 use rustc_target::callconv::FnAbi;
 pub use rustc_type_ir::data_structures::{DelayedMap, DelayedSet};
 pub use rustc_type_ir::fast_reject::DeepRejectCtxt;
@@ -2215,8 +2215,15 @@ impl<'tcx> TyCtxt<'tcx> {
         if use_ident.name != def_ident.name {
             return false;
         }
-        let use_ctxt = use_ident.span.ctxt();
-        let def_ctxt = def_ident.span.ctxt();
+        self.hygienic_ctxt_eq(use_ident.span.ctxt(), def_ident.span.ctxt(), def_parent_def_id)
+    }
+
+    fn hygienic_ctxt_eq(
+        self,
+        use_ctxt: SyntaxContext,
+        def_ctxt: SyntaxContext,
+        def_parent_def_id: DefId,
+    ) -> bool {
         if use_ctxt.is_root() {
             // Every defining expansion descends from the root, so adjustment cannot remove a mark.
             def_ctxt.normalize_to_macros_2_0().is_root()
@@ -2440,18 +2447,19 @@ pub fn provide(providers: &mut Providers) {
     print::provide(providers);
     super::util::bug::provide(providers);
     *providers = Providers {
+        implementations_of_trait: trait_def::local_implementations_of_trait,
         trait_impls_of: trait_def::trait_impls_of_provider,
         blanket_trait_impls: |tcx, trait_id| trait_def::trait_impls_for_bucket(tcx, trait_id, None),
         non_blanket_trait_impls: |tcx, (trait_id, simp)| {
             let impls = trait_def::trait_impls_for_bucket(tcx, trait_id, Some(simp));
             if tcx.dep_graph.is_fully_enabled()
-                && let SimplifiedType::Adt(adt) = simp
+                && let SimplifiedType::Adt(id) | SimplifiedType::Closure(id) = simp
             {
-                let () = tcx.trait_impl_receiver_adt(adt);
+                let () = tcx.trait_impl_receiver_def(id);
             }
             impls
         },
-        trait_impl_receiver_adt: |_, _| (),
+        trait_impl_receiver_def: |_, _| (),
         trait_impls_by_const_arg: trait_def::trait_impls_by_const_arg_provider,
         incoherent_impls: trait_def::incoherent_impls_provider,
         trait_impls_in_crate: trait_def::trait_impls_in_crate_provider,
