@@ -70,8 +70,8 @@ use rustc_macros::extension;
 use rustc_middle::middle::resolve::{
     AstOwner, LifetimeRes, PartialRes, PerOwnerResolverData, ResolverAstLowering,
 };
-use rustc_middle::queries::Providers;
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::util::Providers;
 use rustc_session::diagnostics::add_feature_diagnostics;
 use rustc_span::symbol::{Ident, Symbol, kw, sym};
 use rustc_span::{DUMMY_SP, DesugaringKind, Span, span_bug};
@@ -101,9 +101,10 @@ mod path;
 pub mod stability;
 
 pub fn provide(providers: &mut Providers) {
-    providers.index_ast = index_ast;
-    providers.lower_to_hir = lower_to_hir;
-    providers.resolve_type_relative_delegations =
+    providers.hooks.build_hir_node_index = index::build_hir_node_index;
+    providers.queries.index_ast = index_ast;
+    providers.queries.lower_to_hir = lower_to_hir;
+    providers.queries.resolve_type_relative_delegations =
         delegation::resolution::resolve_type_relative_delegations;
 }
 
@@ -171,6 +172,8 @@ struct PerOwnerLoweringState<'a, 'hir> {
     // -- Accumulated outputs --
     /// Attributes inside the owner being lowered.
     attrs: SortedMap<hir::ItemLocalId, &'hir [rustc_attr_ir::Attribute]>,
+    /// An opaque type must appear in the inner definition list even without a body.
+    has_opaque: bool,
     /// Bodies inside the owner being lowered.
     bodies: Vec<(hir::ItemLocalId, &'hir hir::Body<'hir>)>,
     /// `#[define_opaque]` attributes
@@ -205,6 +208,7 @@ impl<'a, 'hir> PerOwnerLoweringState<'a, 'hir> {
             #[cfg(debug_assertions)]
             relowering_checker: Default::default(),
             attrs: SortedMap::default(),
+            has_opaque: false,
             bodies: Vec::new(),
             define_opaque: None,
             trait_map: Default::default(),
@@ -247,8 +251,40 @@ impl<'a, 'hir> PerOwnerLoweringState<'a, 'hir> {
         let bodies = SortedMap::from_presorted_elements(bodies);
 
         let num_nodes = self.item_local_id_counter.as_usize();
-        let (nodes, parenting, lint_roots, inner_defs) =
-            index::index_hir(tcx, node, &bodies, num_nodes, &attrs);
+        // We can defer indexing when all its other outputs are known. The resolver
+        // rules out nested items, and a second body would be needed for a closure,
+        // anonymous constant or inline constant. Opaque types have no body of their
+        // own. A single attribute row never needs a separate traversal order.
+        let (nodes, parenting, lint_roots, inner_defs) = if tcx.sess.opts.incremental.is_some()
+            && !self.owner.may_have_nested_items
+            && !self.has_opaque
+            && attrs.len() <= 1
+            && bodies.len() == 1
+            && node.body_id().is_some()
+            && node.fn_decl().is_some()
+            && tcx.sess.opts.unstable_opts.unpretty.is_none()
+        {
+            // Validate every HIR ID in debug builds, even if nobody later needs
+            // the index. Check our summary against the full visitor as well.
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    children
+                        .items()
+                        .all(|(_, child)| matches!(child, hir::MaybeOwner::NonOwner(_)))
+                );
+                let (_, parenting, lint_roots, inner_defs) =
+                    index::index_hir(tcx, node, &bodies, num_nodes, &attrs);
+                assert!(
+                    parenting.is_empty() && lint_roots.is_empty() && matches!(inner_defs, Some([]))
+                );
+            }
+            (Default::default(), Default::default(), &[][..], Some(&[][..]))
+        } else {
+            let (nodes, parenting, lint_roots, inner_defs) =
+                index::index_hir(tcx, node, &bodies, num_nodes, &attrs);
+            (nodes.into(), parenting, lint_roots, inner_defs)
+        };
         // Don't hash unless necessary, because it's expensive.
         let rustc_middle::hir::Hashes { bodies_hash, attrs_hash } =
             tcx.hash_owner_nodes(node, &bodies, &attrs, lint_roots, define_opaque);
@@ -264,6 +300,8 @@ impl<'a, 'hir> PerOwnerLoweringState<'a, 'hir> {
         });
         let nodes = hir::OwnerNodes {
             opt_hash: bodies_hash,
+            root: node,
+            num_nodes,
             nodes,
             bodies,
             has_loop_control_attrs,
@@ -1957,6 +1995,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
         opaque_ty_span: Span,
         lower_item_bounds: impl FnOnce(&mut Self) -> &'hir [hir::GenericBound<'hir>],
     ) -> hir::TyKind<'hir> {
+        self.curr_owner.has_opaque = true;
         let opaque_ty_def_id = self.local_def_id(opaque_ty_node_id);
         let opaque_ty_hir_id = self.lower_node_id(opaque_ty_node_id);
         debug!(?opaque_ty_def_id, ?opaque_ty_hir_id);

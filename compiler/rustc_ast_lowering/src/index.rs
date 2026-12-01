@@ -11,6 +11,18 @@ use rustc_span::{DUMMY_SP, Span, span_bug};
 use smallvec::SmallVec;
 use tracing::{debug, instrument};
 
+/// Build the node and parent table for a function with no nested definitions.
+/// Its attribute map has at most one entry, so the visitor needs no ordering marks.
+pub(super) fn build_hir_node_index<'hir>(
+    tcx: TyCtxt<'hir>,
+    owner: &'hir OwnerNodes<'hir>,
+) -> IndexVec<ItemLocalId, ParentedNode<'hir>> {
+    let (nodes, parenting, lint_roots, inner_defs) =
+        index_hir(tcx, owner.root, &owner.bodies, owner.num_nodes, &SortedMap::new());
+    assert!(parenting.is_empty() && lint_roots.is_empty() && matches!(inner_defs, Some([])));
+    nodes
+}
+
 /// A visitor that walks over the HIR and collects `Node`s into a HIR map.
 struct NodeCollector<'a, 'hir> {
     tcx: TyCtxt<'hir>,

@@ -85,7 +85,7 @@ struct CheckLoopVisitor<'tcx> {
 pub(crate) fn check<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId, body: &'tcx hir::Body<'tcx>) {
     // HIR indexing visits every expression in the owner, including nested bodies.
     // Without a `break` or `continue`, there is nothing for this visitor to check.
-    if !tcx.hir_owner_nodes(body.value.hir_id.owner).nodes.iter().any(|node| {
+    if !tcx.hir_node_index(body.value.hir_id.owner).iter().any(|node| {
         matches!(
             node.node,
             Node::Expr(hir::Expr {
