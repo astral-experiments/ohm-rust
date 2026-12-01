@@ -2191,11 +2191,10 @@ rustc_queries! {
         separate_provide_extern
     }
 
-    /// Tracks the keys of a crate's trait-impl directory without decoding its impl lists.
-    query trait_impls_key_hash(_: CrateNum) -> Fingerprint {
+    /// Tracks the trait-impl directories consulted by a lookup across all upstream crates.
+    query upstream_trait_impls_key_hash(_: ()) -> Fingerprint {
         eval_always
-        desc { "fingerprinting the trait-impl directory of a crate" }
-        separate_provide_extern
+        desc { "fingerprinting upstream trait-impl directories" }
     }
 
     /// Given a crate and a trait, look up all impls of that trait in the crate.
@@ -2205,12 +2204,15 @@ rustc_queries! {
         separate_provide_extern
     }
 
-    /// Collects all incoherent impls for the given crate and type.
-    ///
-    /// Do not call this directly, but instead use the `incoherent_impls` query.
-    /// This query is only used to get the data necessary for that query.
-    query crate_incoherent_impls(key: (CrateNum, SimplifiedType)) -> &'tcx [DefId] {
-        desc { "collecting all impls for a type in a crate" }
+    query local_incoherent_impls(key: SimplifiedType) -> &'tcx [DefId] {
+        desc { "collecting all inherent impls for `{:?}`", key }
+    }
+
+    /// Empty directories have no impls for any receiver. For populated directories
+    /// the external metadata input covers both the receiver keys and their impls.
+    query external_incoherent_impls_input(_: CrateNum) -> Option<Svh> {
+        eval_always
+        desc { "tracking input to external metadata queries" }
         separate_provide_extern
     }
 
