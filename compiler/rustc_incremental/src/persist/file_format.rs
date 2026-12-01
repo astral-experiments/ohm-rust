@@ -49,7 +49,8 @@ const FILE_MAGIC: &[u8] = b"RSIC";
 // Upstream provider indices replace cached monomorphization pages.
 // Implicit trait bounds refer to the declaration span.
 // Definition-site MIR for derived methods has a separate dependency kind.
-const HEADER_FORMAT_VERSION: u16 = 61460;
+// Metadata may carry a second set of fingerprints for terminal checks.
+const HEADER_FORMAT_VERSION: u16 = 61461;
 
 pub(crate) fn write_file_header(stream: &mut FileEncoder<'_>, sess: &Session) {
     stream.emit_raw_bytes(FILE_MAGIC);
