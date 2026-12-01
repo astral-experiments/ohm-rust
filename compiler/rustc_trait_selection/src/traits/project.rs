@@ -569,7 +569,7 @@ pub fn normalize_inherent_projection<'a, 'b, 'tcx>(
             // cause code, inherent projections will be printed with identity instantiation in
             // diagnostics which is not ideal.
             // Consider creating separate cause codes for this specific situation.
-            ObligationCauseCode::WhereClause(def_id, span),
+            ObligationCauseCode::WhereClause(def_id, span.into()),
         );
 
         obligations.push(Obligation::with_depth(tcx, nested_cause, depth + 1, param_env, clause));
@@ -1142,7 +1142,7 @@ fn assemble_candidates_from_impls<'cx, 'tcx>(
                     Some(LangItem::PointeeTrait) => {
                         let tail = selcx.tcx().struct_tail_raw(
                             self_ty,
-                            &obligation.cause,
+                            || obligation.cause.span,
                             |ty| {
                                 // We throw away any obligations we get from this, since we normalize
                                 // and confirm these obligations once again during confirmation
@@ -2184,7 +2184,7 @@ fn assoc_term_own_obligations<'cx, 'tcx>(
             ObligationCause::new(
                 obligation.cause.span,
                 obligation.cause.body_def_id,
-                ObligationCauseCode::WhereClause(def_id, span),
+                ObligationCauseCode::WhereClause(def_id, span.into()),
             )
         };
         nested.push(Obligation::with_depth(
