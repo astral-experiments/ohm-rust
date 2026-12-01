@@ -5,7 +5,11 @@
 mod impl_interner;
 pub mod tls;
 
+#[cfg(test)]
+mod tests;
+
 use std::borrow::{Borrow, Cow};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::env::VarError;
 use std::ffi::OsStr;
@@ -24,7 +28,7 @@ use rustc_data_structures::defer;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::intern::Interned;
 use rustc_data_structures::profiling::SelfProfilerRef;
-use rustc_data_structures::sharded::{IntoPointer, ShardedHashMap};
+use rustc_data_structures::sharded::{IntoPointer, ShardedHashMap, make_hash};
 use rustc_data_structures::stable_hash::StableHash;
 use rustc_data_structures::steal::Steal;
 use rustc_data_structures::sync::{
@@ -134,6 +138,41 @@ impl<'tcx> rustc_type_ir::inherent::Span<TyCtxt<'tcx>> for Span {
 
 type InternedSet<'tcx, T> = ShardedHashMap<InternedInSet<'tcx, T>, ()>;
 
+// A power of two so the hash selects a bounded direct-mapped cache slot.
+const INTERNER_CACHE_LEN: usize = 16384;
+const SUPERTRAIT_CACHE_LEN: usize = 16384;
+const CLAUSE_INSTANTIATION_CACHE_LEN: usize = 16384;
+const FN_SIG_INSTANTIATION_CACHE_LEN: usize = 16384;
+
+type SupertraitCacheEntry<'tcx> = (Clause<'tcx>, ty::PolyTraitRef<'tcx>, Clause<'tcx>);
+type ClauseInstantiationCacheEntry<'tcx> =
+    (Clause<'tcx>, GenericArgsRef<'tcx>, ty::Unnormalized<'tcx, Clause<'tcx>>);
+type FnSigInstantiationCacheEntry<'tcx> =
+    (PolyFnSig<'tcx>, GenericArgsRef<'tcx>, ty::Unnormalized<'tcx, PolyFnSig<'tcx>>);
+
+// A worker may never use a substitution cache. Keep its fixed set of slots
+// unallocated until the first lookup.
+struct LazyWorkerCache<T, const N: usize> {
+    entries: OnceCell<Box<[Cell<Option<T>>]>>,
+}
+
+impl<T, const N: usize> LazyWorkerCache<T, N> {
+    fn new() -> Self {
+        Self { entries: OnceCell::new() }
+    }
+}
+
+impl<T, const N: usize> std::ops::Index<usize> for LazyWorkerCache<T, N> {
+    type Output = Cell<Option<T>>;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        // Collect directly into heap storage instead of constructing a large
+        // temporary array on the stack of the first caller.
+        &self.entries.get_or_init(|| (0..N).map(|_| Cell::new(None)).collect())[index]
+    }
+}
+
 pub struct CtxtInterners<'tcx> {
     /// The arena that types, regions, etc. are allocated from.
     arena: &'tcx WorkerLocal<Arena<'tcx>>,
@@ -166,6 +205,20 @@ pub struct CtxtInterners<'tcx> {
     patterns: InternedSet<'tcx, List<ty::Pattern<'tcx>>>,
     outlives: InternedSet<'tcx, List<ty::ArgOutlivesClause<'tcx>>>,
     canonical_inputs: InternedSet<'tcx, CanonicalInputData<TyCtxt<'tcx>>>,
+
+    // Only canonical results from the shared interners are stored here.
+    type_cache: WorkerLocal<[Cell<Option<Ty<'tcx>>>; INTERNER_CACHE_LEN]>,
+    args_cache: WorkerLocal<[Cell<Option<GenericArgsRef<'tcx>>>; INTERNER_CACHE_LEN]>,
+    type_lists_cache: WorkerLocal<[Cell<Option<&'tcx List<Ty<'tcx>>>>; INTERNER_CACHE_LEN]>,
+    predicate_cache: WorkerLocal<[Cell<Option<Predicate<'tcx>>>; INTERNER_CACHE_LEN]>,
+    supertrait_cache:
+        WorkerLocal<LazyWorkerCache<SupertraitCacheEntry<'tcx>, SUPERTRAIT_CACHE_LEN>>,
+    clause_instantiation_cache: WorkerLocal<
+        LazyWorkerCache<ClauseInstantiationCacheEntry<'tcx>, CLAUSE_INSTANTIATION_CACHE_LEN>,
+    >,
+    fn_sig_instantiation_cache: WorkerLocal<
+        LazyWorkerCache<FnSigInstantiationCacheEntry<'tcx>, FN_SIG_INSTANTIATION_CACHE_LEN>,
+    >,
 }
 
 impl<'tcx> CtxtInterners<'tcx> {
@@ -205,16 +258,45 @@ impl<'tcx> CtxtInterners<'tcx> {
             patterns: InternedSet::with_capacity(N),
             outlives: InternedSet::with_capacity(N),
             canonical_inputs: InternedSet::with_capacity(N),
+            type_cache: WorkerLocal::new(|_| [const { Cell::new(None) }; INTERNER_CACHE_LEN]),
+            args_cache: WorkerLocal::new(|_| [const { Cell::new(None) }; INTERNER_CACHE_LEN]),
+            type_lists_cache: WorkerLocal::new(|_| [const { Cell::new(None) }; INTERNER_CACHE_LEN]),
+            predicate_cache: WorkerLocal::new(|_| [const { Cell::new(None) }; INTERNER_CACHE_LEN]),
+            supertrait_cache: WorkerLocal::new(|_| LazyWorkerCache::new()),
+            clause_instantiation_cache: WorkerLocal::new(|_| LazyWorkerCache::new()),
+            fn_sig_instantiation_cache: WorkerLocal::new(|_| LazyWorkerCache::new()),
         }
     }
 
     /// Interns a type. (Use `mk_*` functions instead, where possible.)
     #[allow(rustc::usage_of_ty_tykind)]
-    #[inline(never)]
+    #[inline(always)]
     fn intern_ty(&self, kind: TyKind<'tcx>) -> Ty<'tcx> {
+        let hash = make_hash(&kind);
+        let cache = self
+            .type_cache
+            .get_if_registered()
+            .map(|cache| &cache[hash as usize & (INTERNER_CACHE_LEN - 1)]);
+        if let Some(cache) = cache
+            && let Some(ty) = cache.get()
+            && ty.kind() == &kind
+        {
+            return ty;
+        }
+        let ty = self.intern_ty_shared(hash, kind);
+        if let Some(cache) = cache {
+            cache.set(Some(ty));
+        }
+        ty
+    }
+
+    /// Looks up or inserts a type after the worker cache misses.
+    #[allow(rustc::usage_of_ty_tykind)]
+    #[inline(never)]
+    fn intern_ty_shared(&self, hash: u64, kind: TyKind<'tcx>) -> Ty<'tcx> {
         Ty(Interned::new_unchecked(
             self.type_
-                .intern(kind, |kind| {
+                .intern_with_hash(hash, kind, |kind| {
                     let flags = ty::FlagComputation::<TyCtxt<'tcx>>::for_kind(&kind);
                     InternedInSet(self.arena.alloc(WithCachedTypeInfo {
                         internee: kind,
@@ -245,11 +327,36 @@ impl<'tcx> CtxtInterners<'tcx> {
     }
 
     /// Interns a predicate. (Use `mk_predicate` instead, where possible.)
-    #[inline(never)]
+    #[inline(always)]
     fn intern_predicate(&self, kind: Binder<'tcx, PredicateKind<'tcx>>) -> Predicate<'tcx> {
+        let hash = make_hash(&kind);
+        let cache = self
+            .predicate_cache
+            .get_if_registered()
+            .map(|cache| &cache[hash as usize & (INTERNER_CACHE_LEN - 1)]);
+        if let Some(cache) = cache
+            && let Some(predicate) = cache.get()
+            && predicate.kind() == kind
+        {
+            return predicate;
+        }
+        let predicate = self.intern_predicate_shared(hash, kind);
+        if let Some(cache) = cache {
+            cache.set(Some(predicate));
+        }
+        predicate
+    }
+
+    /// Looks up or inserts a predicate after the worker cache misses.
+    #[inline(never)]
+    fn intern_predicate_shared(
+        &self,
+        hash: u64,
+        kind: Binder<'tcx, PredicateKind<'tcx>>,
+    ) -> Predicate<'tcx> {
         Predicate(Interned::new_unchecked(
             self.predicate
-                .intern(kind, |kind| {
+                .intern_with_hash(hash, kind, |kind| {
                     let flags = ty::FlagComputation::<TyCtxt<'tcx>>::for_predicate(kind);
                     InternedInSet(self.arena.alloc(WithCachedTypeInfo {
                         internee: kind,
@@ -666,6 +773,9 @@ impl<'tcx> TyCtxtFeed<'tcx, LocalDefId> {
 /// reduce the number of top-level fields in [`GlobalCtxt`].
 #[derive(Default)]
 pub struct GlobalCaches<'tcx> {
+    /// Caches completed type freshening results that erase only free regions.
+    pub freshened_types: WorkerLocal<RefCell<FxHashMap<Ty<'tcx>, Ty<'tcx>>>>,
+
     // Internal caches for metadata decoding. No need to track deps on this.
     pub ty_rcache: Lock<FxHashMap<ty::CReaderCacheKey, Ty<'tcx>>>,
 
@@ -2083,8 +2193,6 @@ macro_rules! slice_interners {
 // should be used when possible, because it's faster.
 slice_interners!(
     const_lists: pub mk_const_list(Const<'tcx>),
-    args: pub mk_args(GenericArg<'tcx>),
-    type_lists: pub mk_type_list(Ty<'tcx>),
     canonical_var_kinds: pub mk_canonical_var_kinds(CanonicalVarKind<'tcx>),
     poly_existential_predicates: intern_poly_existential_predicates(PolyExistentialPredicate<'tcx>),
     projs: pub mk_projs(ProjectionKind),
@@ -2099,6 +2207,74 @@ slice_interners!(
 );
 
 impl<'tcx> TyCtxt<'tcx> {
+    /// Interns a type list, reusing canonical lists from the current worker when possible.
+    #[inline]
+    pub fn mk_type_list(self, v: &[Ty<'tcx>]) -> &'tcx List<Ty<'tcx>> {
+        if v.is_empty() {
+            return List::empty();
+        }
+        let hash = make_hash(v);
+        let cache = self
+            .interners
+            .type_lists_cache
+            .get_if_registered()
+            .map(|cache| &cache[hash as usize & (INTERNER_CACHE_LEN - 1)]);
+        if let Some(cache) = cache
+            && let Some(types) = cache.get()
+            && types.as_slice() == v
+        {
+            return types;
+        }
+        let types = self.mk_type_list_shared(hash, v);
+        if let Some(cache) = cache {
+            cache.set(Some(types));
+        }
+        types
+    }
+
+    /// Looks up or inserts a type list after the worker cache misses.
+    #[inline(never)]
+    fn mk_type_list_shared(self, hash: u64, v: &[Ty<'tcx>]) -> &'tcx List<Ty<'tcx>> {
+        self.interners
+            .type_lists
+            .intern_ref_with_hash(hash, v, || InternedInSet(List::from_arena(&*self.arena, (), v)))
+            .0
+    }
+
+    /// Interns a list of generic arguments.
+    #[inline]
+    pub fn mk_args(self, v: &[GenericArg<'tcx>]) -> GenericArgsRef<'tcx> {
+        if v.is_empty() {
+            return List::empty();
+        }
+        let hash = make_hash(v);
+        let cache = self
+            .interners
+            .args_cache
+            .get_if_registered()
+            .map(|cache| &cache[hash as usize & (INTERNER_CACHE_LEN - 1)]);
+        if let Some(cache) = cache
+            && let Some(args) = cache.get()
+            && args.as_slice() == v
+        {
+            return args;
+        }
+        let args = self.mk_args_shared(hash, v);
+        if let Some(cache) = cache {
+            cache.set(Some(args));
+        }
+        args
+    }
+
+    /// Looks up or inserts generic arguments after the worker cache misses.
+    #[inline(never)]
+    fn mk_args_shared(self, hash: u64, v: &[GenericArg<'tcx>]) -> GenericArgsRef<'tcx> {
+        self.interners
+            .args
+            .intern_ref_with_hash(hash, v, || InternedInSet(List::from_arena(&*self.arena, (), v)))
+            .0
+    }
+
     /// Given a `fn` sig, returns an equivalent `unsafe fn` type;
     /// that is, a `fn` type that is equivalent in every way for being
     /// unsafe.
@@ -2185,6 +2361,99 @@ impl<'tcx> TyCtxt<'tcx> {
         binder: Binder<'tcx, PredicateKind<'tcx>>,
     ) -> Predicate<'tcx> {
         if pred.kind() != binder { self.mk_predicate(binder) } else { pred }
+    }
+
+    /// Reuses signature substitutions after the caller has queried the uninstantiated signature.
+    pub(crate) fn instantiate_fn_sig(
+        self,
+        bound_sig: ty::EarlyBinder<'tcx, PolyFnSig<'tcx>>,
+        args: GenericArgsRef<'tcx>,
+    ) -> ty::Unnormalized<'tcx, PolyFnSig<'tcx>> {
+        use ty::TypeVisitableExt;
+
+        if cfg!(debug_assertions) {
+            return bound_sig.instantiate(self, args);
+        }
+
+        let sig = bound_sig.skip_binder();
+        if !sig.has_param() {
+            return ty::Unnormalized::new(sig);
+        }
+        let cache = self.interners.fn_sig_instantiation_cache.get_if_registered().map(|cache| {
+            &cache[make_hash(&(sig, args)) as usize & (FN_SIG_INSTANTIATION_CACHE_LEN - 1)]
+        });
+        if let Some(cache) = cache
+            && let Some((cached_sig, cached_args, result)) = cache.get()
+            && cached_sig == sig
+            && cached_args == args
+        {
+            return result;
+        }
+        let result = bound_sig.instantiate(self, args);
+        if let Some(cache) = cache {
+            cache.set(Some((sig, args, result)));
+        }
+        result
+    }
+
+    /// Reuses structural clause instantiation without caching normalization or inference results.
+    pub fn instantiate_clause(
+        self,
+        bound_clause: ty::EarlyBinder<'tcx, Clause<'tcx>>,
+        args: GenericArgsRef<'tcx>,
+    ) -> ty::Unnormalized<'tcx, Clause<'tcx>> {
+        use ty::TypeVisitableExt;
+
+        if cfg!(debug_assertions) {
+            return bound_clause.instantiate(self, args);
+        }
+
+        let clause = bound_clause.skip_binder();
+        if !clause.has_param() {
+            return ty::Unnormalized::new(clause);
+        }
+        let cache = self.interners.clause_instantiation_cache.get_if_registered().map(|cache| {
+            &cache[make_hash(&(clause, args)) as usize & (CLAUSE_INSTANTIATION_CACHE_LEN - 1)]
+        });
+        if let Some(cache) = cache
+            && let Some((cached_clause, cached_args, result)) = cache.get()
+            && cached_clause == clause
+            && cached_args == args
+        {
+            return result;
+        }
+        let result = bound_clause.instantiate(self, args);
+        if let Some(cache) = cache {
+            cache.set(Some((clause, args, result)));
+        }
+        result
+    }
+
+    /// Reuses pure supertrait substitutions, including their complete binder, within a worker.
+    pub(crate) fn instantiate_supertrait(
+        self,
+        clause: Clause<'tcx>,
+        trait_ref: ty::PolyTraitRef<'tcx>,
+    ) -> Clause<'tcx> {
+        if cfg!(debug_assertions) {
+            return clause.instantiate_supertrait_uncached(self, trait_ref);
+        }
+
+        let cache = self.interners.supertrait_cache.get_if_registered().map(|cache| {
+            &cache[make_hash(&(clause, trait_ref)) as usize & (SUPERTRAIT_CACHE_LEN - 1)]
+        });
+        if let Some(cache) = cache
+            && let Some((cached_clause, cached_trait_ref, result)) = cache.get()
+            && cached_clause == clause
+            && cached_trait_ref == trait_ref
+        {
+            return result;
+        }
+        let result = clause.instantiate_supertrait_uncached(self, trait_ref);
+        if let Some(cache) = cache {
+            cache.set(Some((clause, trait_ref, result)));
+        }
+        result
     }
 
     /// If you have a [`ty::Alias`], you should almost certainly be calling
@@ -2400,7 +2669,17 @@ impl<'tcx> TyCtxt<'tcx> {
     #[allow(rustc::usage_of_ty_tykind)]
     #[inline]
     pub fn mk_ty_from_kind(self, st: TyKind<'tcx>) -> Ty<'tcx> {
-        self.interners.intern_ty(st)
+        match st {
+            ty::Bool => self.types.bool,
+            ty::Char => self.types.char,
+            ty::Int(kind) => Ty::new_int(self, kind),
+            ty::Uint(kind) => Ty::new_uint(self, kind),
+            ty::Float(kind) => Ty::new_float(self, kind),
+            ty::Str => self.types.str_,
+            ty::Never => self.types.never,
+            ty::Tuple(fields) if fields.is_empty() => self.types.unit,
+            kind => self.interners.intern_ty(kind),
+        }
     }
 
     pub fn mk_param_from_def(self, param: &ty::GenericParamDef) -> GenericArg<'tcx> {
