@@ -23,11 +23,13 @@ use tracing::debug;
 use crate::dep_graph::dep_node::{make_compile_codegen_unit, make_compile_mono_item};
 use crate::dep_graph::{DepNode, DepNodeKey, WorkProduct, WorkProductId};
 use crate::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use crate::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo};
 use crate::ty::{self, GenericArgs, Instance, InstanceKind, ShimKind, SymbolName, Ty, TyCtxt};
 
 /// The high word of an upstream monomorphization's key. Two different instances
 /// in the same bucket are distinguished by their original definition and arguments.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, StableHash)]
+#[derive(TyEncodable, TyDecodable)]
 pub struct UpstreamMonoBucket(pub u32);
 
 impl UpstreamMonoBucket {
@@ -54,8 +56,32 @@ impl UpstreamMonoBucket {
     }
 }
 
+impl<'tcx> TyCtxt<'tcx> {
+    /// Read one upstream export, tracking the same dependency as a full-table lookup.
+    pub fn exported_generic_symbol(self, cnum: CrateNum, ordinal: usize) -> ExportedSymbol<'tcx> {
+        let cache = &self.query_system.query_vtables.exported_generic_symbols.cache;
+        if let Some(value) = crate::query::calls::try_get_cached(self, cache, cnum) {
+            let symbols: &'tcx [(ExportedSymbol<'tcx>, SymbolExportInfo)] =
+                crate::query::erase::restore_val(value);
+            return symbols[ordinal].0;
+        }
+
+        // A green external query need not materialize every row. Track it even if
+        // the packed ordinal has not changed: the exact instance there may differ.
+        self.ensure_ok().exported_generic_symbols(cnum);
+        if let Some(symbol) = self.indexed_generic_export_untracked(cnum, ordinal) {
+            if self.sess.opts.unstable_opts.incremental_verify_ich {
+                assert_eq!(symbol, self.exported_generic_symbols(cnum)[ordinal].0);
+            }
+            symbol
+        } else {
+            self.exported_generic_symbols(cnum)[ordinal].0
+        }
+    }
+}
+
 /// One selected upstream provider. The table keeps one row per exact instance.
-#[derive(Copy, Clone, Debug, StableHash)]
+#[derive(Copy, Clone, Debug, StableHash, TyEncodable, TyDecodable)]
 pub struct UpstreamMono<'tcx> {
     pub bucket: UpstreamMonoBucket,
     pub def_id: DefId,
