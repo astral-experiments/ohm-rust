@@ -181,6 +181,7 @@ impl_erasable_for_types_with_no_type_params! {
     (),
     (Fingerprint, Fingerprint),
     (traits::solve::QueryResult<'_>, &'_ traits::solve::inspect::Probe<TyCtxt<'_>>, ty::RequiredDepth),
+    (usize, bool),
     Fingerprint,
     Option<&'_ OsStr>,
     Option<&'_ [rustc_hir::PreciseCapturingArgKind<rustc_span::Symbol, rustc_span::Symbol>]>,
