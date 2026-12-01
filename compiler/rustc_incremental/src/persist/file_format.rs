@@ -50,8 +50,7 @@ where
     // truncate and overwrite it, since it might be a shared hard-link, the
     // underlying data of which we don't want to modify.
     //
-    // We have to ensure we have dropped the memory maps to this file
-    // before performing this removal.
+    // On platforms that cannot unlink mapped files, drop the memory maps first.
     match fs::remove_file(&path_buf) {
         Ok(()) => {
             debug!("save: remove old file");
@@ -123,8 +122,8 @@ pub(crate) fn open_incremental_file(
 
     // SAFETY: This process must not modify nor remove the backing file while the memory map lives.
     // For the dep-graph and the work product index, it is as soon as the decoding is done.
-    // For the query result cache, the memory map is dropped in save_dep_graph before calling
-    // save_in and trying to remove the backing file.
+    // For the query result cache, save_dep_graph writes the replacement to a staging file
+    // and drops the memory map before renaming that file over the backing file.
     //
     // There is no way to prevent another process from modifying this file.
     let mmap = unsafe { Mmap::map(file) }?;

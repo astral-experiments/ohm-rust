@@ -149,6 +149,12 @@ jobs:
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
           --set rust.lto=off test --stage 2 tests/ui-fulldeps/coroutine-layout-projection.rs
 
+      - name: Run retained static allocation regression
+        if: matrix.os == 'namespace-profile-ubuntu-24-04-16'
+        run: >-
+          python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
+          --set rust.lto=off test --stage 2 tests/ui-fulldeps/incremental-retained-static.rs
+
       - name: Inspect coroutine states with GDB
         if: matrix.os == 'namespace-profile-ubuntu-24-04-16'
         shell: bash
@@ -211,6 +217,14 @@ jobs:
           --compiletest-rustc-args=-Zthreads=8
           --compiletest-rustc-args=-Zincremental-verify-ich
           tests/incremental/hygiene tests/incremental/derive_macro_expansion
+          tests/incremental/promote-cached-query-value.rs
+          tests/incremental/forward-cached-query-value.rs
+
+      - name: Run retained allocation identity test
+        run: >-
+          python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
+          --set rust.lto=off test --stage 1 compiler/rustc_middle
+          --test-args aliases_preserve_allocation_identity
 
       - name: Run incremental directory copy tests
         run: >-
@@ -249,6 +263,8 @@ jobs:
             tests/run-make/stable-cgu-merging
             tests/run-make/test-harness-exact-filter
             tests/run-make/parallel-query-depth-limits
+            tests/run-make/incremental-retained-cache-snapshot
+            tests/run-make/ohm-retained-mono-values
             tests/run-make/incremental-lint-visibilities
           )
           selected=()

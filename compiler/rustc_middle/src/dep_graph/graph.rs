@@ -1099,11 +1099,9 @@ impl DepGraph {
         }
     }
 
-    /// This method loads all on-disk cacheable query results into memory, so
-    /// they can be written out to the new cache file again. Most query results
-    /// will already be in memory but in the case where we marked something as
-    /// green but then did not need the value, that value will never have been
-    /// loaded from disk.
+    /// Preserves disk-cached results for green queries whose values were not
+    /// needed in this session. Promotion can retain their serialized bytes or
+    /// load them into memory for re-encoding when compacting the cache.
     ///
     /// This method will only load queries that will end up in the disk cache.
     /// Other queries will not be executed.
@@ -1111,22 +1109,50 @@ impl DepGraph {
         let _prof_timer = tcx.prof.generic_activity("incr_comp_query_cache_promotion");
 
         let data = self.data.as_ref().unwrap();
-        for prev_index in data.colors.values.indices() {
-            match data.colors.get(prev_index) {
-                DepNodeColor::Green(dep_node_index) => {
-                    let dep_node = data.previous.index_to_node(prev_index);
-                    if let Some(promote_fn) =
-                        tcx.dep_kind_vtable(dep_node.kind).promote_from_disk_fn
-                    {
-                        promote_fn(tcx, *dep_node, prev_index, dep_node_index)
-                    };
-                }
-                DepNodeColor::Unknown | DepNodeColor::Red => {
-                    // We can skip red nodes because a node can only be marked
-                    // as red if the query result was recomputed and thus is
-                    // already in memory.
+        let previous_node_count = data.colors.values.len();
+        let on_disk_cache = tcx.query_system.on_disk_cache.as_ref().unwrap();
+        let retain_mono = std::env::var("OHM_RETAIN_MONO_QUERY_VALUES").as_deref() != Ok("0");
+        let trace_mono = std::env::var("OHM_MONO_GRAPH_TRACE").as_deref() == Ok("1");
+        let mut retained_mono = 0usize;
+        let mut retained_items = 0usize;
+        let mut unpromoted_mono = 0usize;
+
+        // Only nodes with saved query values can need promotion. Avoid scanning the entire old
+        // graph and recovering keys for queries that never had a disk-cached value.
+        for prev_index in on_disk_cache.cached_query_indices() {
+            // Ignore invalid cache entries that the old graph could not have referenced.
+            if prev_index.as_usize() >= previous_node_count {
+                continue;
+            }
+            let DepNodeColor::Green(dep_node_index) = data.colors.get(prev_index) else {
+                // Red nodes were recomputed and their values are already in memory.
+                continue;
+            };
+            let dep_node = data.previous.index_to_node(prev_index);
+            if let Some(promote_fn) = tcx.dep_kind_vtable(dep_node.kind).promote_from_disk_fn {
+                promote_fn(tcx, *dep_node, prev_index, dep_node_index)
+            } else if (retain_mono || trace_mono)
+                && matches!(dep_node.kind, DepKind::items_of_instance | DepKind::size_estimate)
+            {
+                // Forwarding validated bytes does not require recovering the opaque query key.
+                let forwarded = retain_mono
+                    && on_disk_cache.try_forward_query_value(prev_index, dep_node_index);
+                if trace_mono {
+                    if forwarded {
+                        retained_mono += 1;
+                        retained_items += usize::from(dep_node.kind == DepKind::items_of_instance);
+                    } else {
+                        unpromoted_mono += 1;
+                    }
                 }
             }
+        }
+        if trace_mono {
+            let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+            eprintln!(
+                "ohm-mono-graph: crate={crate_name} retained={retained_mono} \
+                 retained_items={retained_items} unpromoted={unpromoted_mono}"
+            );
         }
     }
 

@@ -64,26 +64,38 @@ pub(crate) fn save_dep_graph(tcx: TyCtxt<'_>) {
                     let on_disk_cache = tcx.query_system.on_disk_cache.as_ref().unwrap();
 
                     // For every green dep node that has a disk-cached value from the
-                    // previous session, make sure the value is loaded into the memory
-                    // cache, so that it will be serialized as part of this session.
+                    // previous session, retain its value in this session's cache.
+                    // Promotion either loads the value for re-encoding or carries its
+                    // serialized bytes forward with their original decoding context.
                     //
                     // This reads data from the previous session, so it needs to happen
                     // before dropping the mmap.
                     //
-                    // FIXME(Zalathar): This step is intended to be cheap, but still does
-                    // quite a lot of work, especially in builds with few or no changes.
-                    // Can we be smarter about how we identify values that need promotion?
-                    // Can we promote values without decoding them into the memory cache?
                     tcx.dep_graph.exec_cache_promotions(tcx);
+                    let promotion = on_disk_cache.take_query_cache_promotion();
 
-                    // Drop the memory map so that we can remove the file and write to it.
+                    // Encoding allocations can load retained queries, such as the codegen
+                    // attributes of a referenced static. Keep the old cache readable until
+                    // serialization finishes, then release its mappings before replacing it.
+                    let staging_query_cache_path = query_cache_path.with_extension("tmp");
+                    file_format::save_in(
+                        sess,
+                        staging_query_cache_path.clone(),
+                        "query cache",
+                        |encoder| {
+                            tcx.sess.time("incr_comp_serialize_result_cache", || {
+                                on_disk_cache::OnDiskCache::serialize(tcx, encoder, promotion)
+                            })
+                        },
+                    );
                     on_disk_cache.close_serialized_data_mmap();
-
-                    file_format::save_in(sess, query_cache_path, "query cache", |encoder| {
-                        tcx.sess.time("incr_comp_serialize_result_cache", || {
-                            on_disk_cache::OnDiskCache::serialize(tcx, encoder)
-                        })
-                    });
+                    if let Err(err) = fs::rename(&staging_query_cache_path, &query_cache_path) {
+                        sess.dcx().emit_fatal(diagnostics::WriteNew {
+                            name: "query cache",
+                            path: query_cache_path,
+                            err,
+                        });
+                    }
                 });
             },
         );
