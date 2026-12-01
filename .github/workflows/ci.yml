@@ -274,8 +274,10 @@ jobs:
           --set rust.lto=off test --stage 1 tests/incremental/rdr
           tests/incremental/mono_item_partition_body_change.rs
           tests/incremental/mono_item_partition_caller_local_body_change.rs
+          tests/incremental/mono_item_partition_edited_roots.rs
           tests/incremental/mono_item_partition_library_body_change.rs
           tests/incremental/mono_item_partition_library_distinct_edges.rs
+          tests/incremental/mono_item_partition_removed_callee.rs
           tests/incremental/mono_item_partition_stable_merging.rs
           tests/incremental/mono_item_partition_test_body_change.rs
           tests/incremental/mono_item_partition_test_changed_edges.rs
@@ -308,6 +310,7 @@ jobs:
             tests/run-make/reset-codegen-1
             tests/run-make/stable-cgu-merging
             tests/run-make/ohm-split-large-cgus
+            tests/run-make/ohm-cgu-version-stability
             tests/run-make/test-harness-exact-filter
             tests/run-make/parallel-query-depth-limits
             tests/run-make/incremental-derive-call-site
