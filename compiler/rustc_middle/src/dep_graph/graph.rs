@@ -363,8 +363,25 @@ impl DepGraph {
         OP: FnOnce() -> R,
     {
         match self.data() {
-            Some(data) => data.with_task(dep_node, tcx, op, hash_result),
+            Some(data) => data.with_task(dep_node, tcx, op, hash_result, false),
             None => (op(), self.next_virtual_depnode_index()),
+        }
+    }
+
+    /// Mark the external metadata input just read by this provider as a
+    /// whole-crate hash. Those hashes typically identify immutable dependencies
+    /// such as registry crates. Suppliers with public API hashes retain per-query
+    /// fingerprints so unrelated edits can still stop at individual queries.
+    pub fn mark_whole_crate_read(&self, tcx: TyCtxt<'_>) {
+        if tcx.sess.opts.unstable_opts.public_api_hash
+            && tcx.sess.opts.unstable_opts.ohm_shared_stages
+            && self.data.is_some()
+        {
+            read_deps(|task_deps| {
+                if let TaskDepsRef::Allow(deps) = task_deps {
+                    deps.inner.lock().whole_crate_read = true;
+                }
+            });
         }
     }
 
@@ -396,6 +413,7 @@ impl DepGraphData {
         tcx: TyCtxt<'tcx>,
         op: OP,
         hash_result: Option<fn(&mut StableHashState<'_>, &R) -> Fingerprint>,
+        may_forward_input: bool,
     ) -> (R, DepNodeIndex)
     where
         OP: FnOnce() -> R,
@@ -412,16 +430,29 @@ impl DepGraphData {
         let (result, task_deps) = if tcx.is_eval_always(dep_node.kind) {
             (with_deps(TaskDepsRef::EvalAlways, op), None)
         } else {
-            let task_deps = Lock::new(TaskDeps::new(
+            let task_deps = ActiveTaskDeps::new(TaskDeps::new(
                 #[cfg(debug_assertions)]
                 Some(dep_node),
             ));
-            (with_deps(TaskDepsRef::Allow(&task_deps), op), Some(task_deps.into_inner()))
+            (with_deps(TaskDepsRef::Allow(&task_deps), op), Some(task_deps.inner.into_inner()))
         };
 
         let edges: &[DepNodeIndex] = task_deps.as_ref().map_or(&[], |deps| deps.edges());
-        let dep_node_index =
-            self.hash_result_and_alloc_node(tcx, dep_node, edges, &result, hash_result);
+        // Forward a whole-crate hash when it is the only input to a decode.
+        // Extra reads (including diagnostics and query feeds) need their own
+        // row. Keep existing keys for coloring and distinct invocation indices
+        // for on-disk values, profiling and dep-graph inspection.
+        let dep_node_index = if may_forward_input
+            && let [input] = edges
+            && task_deps.as_ref().is_some_and(|deps| deps.whole_crate_read)
+            && !tcx.sess.opts.unstable_opts.query_dep_graph
+            && !tcx.sess.opts.unstable_opts.self_profile.enabled()
+            && self.previous.node_to_index_opt(&dep_node).is_none()
+        {
+            *input
+        } else {
+            self.hash_result_and_alloc_node(tcx, dep_node, edges, &result, hash_result)
+        };
         if let Some(TaskDeps { reads: TaskReads::Recorded(recorder), .. }) = task_deps {
             recorder.release(&self.read_recorder_pool);
         }
@@ -450,12 +481,12 @@ impl DepGraphData {
     {
         debug_assert!(!tcx.is_eval_always(dep_kind));
 
-        let task_deps = Lock::new(TaskDeps::new(
+        let task_deps = ActiveTaskDeps::new(TaskDeps::new(
             #[cfg(debug_assertions)]
             None,
         ));
         let result = with_deps(TaskDepsRef::Allow(&task_deps), op);
-        let task_deps = task_deps.into_inner();
+        let task_deps = task_deps.inner.into_inner();
         let reads = task_deps.edges();
 
         let dep_node_index = match reads.len() {
@@ -539,8 +570,8 @@ impl DepGraph {
     pub fn read_index(&self, dep_node_index: DepNodeIndex) {
         if let Some(ref data) = self.data {
             read_deps(|task_deps| {
-                let mut task_deps = match task_deps {
-                    TaskDepsRef::Allow(deps) => deps.lock(),
+                let deps = match task_deps {
+                    TaskDepsRef::Allow(deps) => deps,
                     TaskDepsRef::EvalAlways => {
                         // We don't need to record dependencies of eval_always
                         // queries. They are re-evaluated unconditionally anyway.
@@ -552,26 +583,18 @@ impl DepGraph {
                         panic_on_forbidden_read(data, dep_node_index)
                     }
                 };
-                let task_deps = &mut *task_deps;
 
                 if cfg!(debug_assertions) {
                     data.current.total_read_count.fetch_add(1, Ordering::Relaxed);
                 }
 
-                let new_read = task_deps.reads.insert(dep_node_index, &data.read_recorder_pool);
-                if new_read {
+                let new_read = deps.insert(
+                    dep_node_index,
+                    &data.read_recorder_pool,
                     #[cfg(debug_assertions)]
-                    {
-                        if let Some(target) = task_deps.node
-                            && let Some(ref forbidden_edge) = data.current.forbidden_edge
-                        {
-                            let src = forbidden_edge.index_to_node.lock()[&dep_node_index];
-                            if forbidden_edge.test(&src, &target) {
-                                panic!("forbidden edge {:?} -> {:?} created", src, target)
-                            }
-                        }
-                    }
-                } else if cfg!(debug_assertions) {
+                    data.current.forbidden_edge.as_ref(),
+                );
+                if cfg!(debug_assertions) && !new_read {
                     data.current.total_duplicate_read_count.fetch_add(1, Ordering::Relaxed);
                 }
             })
@@ -689,7 +712,7 @@ impl DepGraph {
             let mut reads = SmallVec::<[DepNodeIndex; SMALL_READS_MAX]>::new();
             read_deps(|task_deps| match task_deps {
                 TaskDepsRef::Allow(deps) => {
-                    reads = SmallVec::from_slice(deps.lock().edges());
+                    reads = SmallVec::from_slice(deps.inner.lock().edges());
                 }
                 TaskDepsRef::EvalAlways => {
                     reads.push(DepNodeIndex::FOREVER_RED_NODE);
@@ -866,6 +889,18 @@ impl DepGraphData {
             let computed_fingerprint = value_fingerprint;
             let value_fingerprint = value_fingerprint.unwrap_or(Fingerprint::ZERO);
 
+            // Re-executing a query can change its dependencies even if its
+            // result stays green. Input rows typically have at most one edge:
+            // when that list is identical too, the entire row can stay put.
+            if is_green
+                && self.current.encoder.retains_indices()
+                && self.previous.has_same_short_edges(prev_index, edges)
+            {
+                return self
+                    .promote_node_and_deps_to_current::<true>(prev_index, &[])
+                    .unwrap_or_else(|| panic!("dep node {prev_index:?} is unexpectedly red"));
+            }
+
             let dep_node_index = self.current.encoder.send_and_color(
                 prev_index,
                 &self.colors,
@@ -1018,6 +1053,7 @@ impl DepGraph {
                 DepKind::crates
                 | DepKind::upstream_trait_impls_key_hash
                 | DepKind::implementations_of_trait
+                | DepKind::external_metadata_input_hash
                 | DepKind::type_of => direct_bucket_inputs = true,
                 _ => return None,
             }
@@ -1098,19 +1134,18 @@ impl DepGraphData {
                 // dependencies green.
 
                 if self.current.encoder.retains_indices() {
-                    let result = self.try_mark_previous_green::<true>(
-                        tcx,
-                        prev_index,
-                        None,
-                        &mut Vec::new(),
-                    );
+                    let result = self.try_mark_previous_green::<true>(tcx, prev_index, None, None);
                     return result.map(|index| (prev_index, index));
                 }
                 // Reuse a per-worker buffer for the edges instead of allocating one per call.
                 // The recursion gives it back empty: each `EdgeFrame` pops its edges on drop.
                 let mut edge_buf = self.green_edge_buf.take();
-                let result =
-                    self.try_mark_previous_green::<false>(tcx, prev_index, None, &mut edge_buf);
+                let result = self.try_mark_previous_green::<false>(
+                    tcx,
+                    prev_index,
+                    None,
+                    Some(&mut edge_buf),
+                );
                 debug_assert!(edge_buf.is_empty());
                 self.green_edge_buf.set(edge_buf);
                 result.map(|dep_node_index| (prev_index, dep_node_index))
@@ -1126,85 +1161,58 @@ impl DepGraphData {
         prev_dep_node_index: SerializedDepNodeIndex,
         frame: Option<&MarkFrame<'_>>,
         // Amortized buffer to store edges in.
-        edge_buf: &mut Vec<DepNodeIndex>,
+        edge_buf: Option<&mut Vec<DepNodeIndex>>,
     ) -> Option<DepNodeIndex> {
-        let mut edges = EdgeFrame::new(edge_buf);
-        let frame = MarkFrame { index: prev_dep_node_index, parent: frame };
-
-        // We never try to mark eval_always nodes as green
         debug_assert!(!tcx.is_eval_always(self.previous.index_to_node(prev_dep_node_index).kind));
-
-        for parent_dep_node_index in self.previous.edge_targets_from(prev_dep_node_index) {
-            match self.colors.get(parent_dep_node_index) {
-                // This dependency has been marked as green before, we are still ok and can
-                // continue checking the remaining dependencies.
-                DepNodeColor::Green(parent_index) => {
-                    if !RETAIN_INDICES {
-                        edges.push(parent_index);
+        // When the old row keeps its indices, its edges are already in their
+        // final form. Only compacting sessions need an edge buffer or its guard.
+        let mut edges = if RETAIN_INDICES { None } else { Some(EdgeFrame::new(edge_buf.unwrap())) };
+        let frame = MarkFrame { index: prev_dep_node_index, parent: frame };
+        let colors = self.colors.values.as_slice();
+        self.previous.try_for_each_edge(
+            prev_dep_node_index,
+            #[inline(always)]
+            |parent_dep_node_index| {
+                // A retained edge already names its current index. Avoid decoding
+                // a green color into an index just to discard it.
+                let color = if RETAIN_INDICES {
+                    match colors[parent_dep_node_index].load(Ordering::Acquire) {
+                        value if value < COMPRESSED_RED => {
+                            debug_assert_eq!(value, parent_dep_node_index.as_u32());
+                            return Some(());
+                        }
+                        COMPRESSED_RED => return None,
+                        _ => DepNodeColor::Unknown,
                     }
-                    continue;
-                }
-
-                // This dependency's result is different to the previous compilation session. We
-                // cannot mark this dep_node as green, so stop checking.
-                DepNodeColor::Red => return None,
-
-                // We still need to determine this dependency's colour.
-                DepNodeColor::Unknown => {}
-            }
-
-            let parent_dep_node = self.previous.index_to_node(parent_dep_node_index);
-
-            // If this dependency isn't eval_always, try to mark it green recursively.
-            if !tcx.is_eval_always(parent_dep_node.kind)
-                && let Some(parent_index) = self.try_mark_previous_green::<RETAIN_INDICES>(
-                    tcx,
-                    parent_dep_node_index,
-                    Some(&frame),
-                    // Pass the edge buffer to the recursive call.
-                    // It will use an `EdgeFrame` to give it back unchanged.
-                    edges.buf,
-                )
-            {
-                if !RETAIN_INDICES {
+                } else {
+                    self.colors.get(parent_dep_node_index)
+                };
+                let parent_index = match color {
+                    DepNodeColor::Green(index) => index,
+                    DepNodeColor::Red => return None,
+                    DepNodeColor::Unknown => {
+                        let parent_dep_node = self.previous.index_to_node(parent_dep_node_index);
+                        if !tcx.is_eval_always(parent_dep_node.kind)
+                            && let Some(index) = self.try_mark_previous_green::<RETAIN_INDICES>(
+                                tcx,
+                                parent_dep_node_index,
+                                Some(&frame),
+                                // The recursive call's `EdgeFrame` restores the buffer.
+                                edges.as_mut().map(|edges| &mut *edges.buf),
+                            )
+                        {
+                            index
+                        } else {
+                            self.try_force_green(tcx, parent_dep_node_index, &frame)?
+                        }
+                    }
+                };
+                if let Some(edges) = &mut edges {
                     edges.push(parent_index);
                 }
-                continue;
-            }
-
-            // We failed to mark it green, so we try to force the query.
-            if !tcx.try_force_from_dep_node(
-                *parent_dep_node,
-                parent_dep_node_index,
-                Some(prev_dep_node_index),
-                &frame,
-            ) {
-                return None;
-            }
-
-            match self.colors.get(parent_dep_node_index) {
-                DepNodeColor::Green(parent_index) => {
-                    if !RETAIN_INDICES {
-                        edges.push(parent_index);
-                    }
-                    continue;
-                }
-                DepNodeColor::Red => return None,
-                DepNodeColor::Unknown => {}
-            }
-
-            if tcx.dcx().has_errors_or_delayed_bugs().is_none() {
-                panic!("try_mark_previous_green() - forcing failed to set a color");
-            }
-
-            // If the query we just forced has resulted in some kind of compilation error, we
-            // cannot rely on the dep-node color having been properly updated. This means that the
-            // query system has reached an invalid state. We let the compiler continue (by
-            // returning `None`) so it can emit error messages and wind down, but rely on the fact
-            // that this invalid state will not be persisted to the incremental compilation cache
-            // because of compilation errors being present.
-            return None;
-        }
+                Some(())
+            },
+        )?;
 
         // If we got here without hitting a `return` that means that all
         // dependencies of this DepNode could be marked as green. Therefore we
@@ -1216,13 +1224,46 @@ impl DepGraphData {
         // adding all the appropriate edges imported from the previous graph.
         //
         // `no_hash` nodes may fail this promotion due to already being conservatively colored red.
-        let dep_node_index = self
-            .promote_node_and_deps_to_current::<RETAIN_INDICES>(prev_dep_node_index, edges.get())?;
+        let dep_node_index = self.promote_node_and_deps_to_current::<RETAIN_INDICES>(
+            prev_dep_node_index,
+            edges.as_ref().map_or(&[], |edges| edges.get()),
+        )?;
 
         // ... and finally storing a "Green" entry in the color map.
         // Multiple threads can all write the same color here.
 
         Some(dep_node_index)
+    }
+
+    /// Force an uncolored dependency when recursive validation cannot turn it green.
+    /// Keep the query dispatch out of the edge loops and their recursive stack frames.
+    #[inline(never)]
+    fn try_force_green(
+        &self,
+        tcx: TyCtxt<'_>,
+        index: SerializedDepNodeIndex,
+        frame: &MarkFrame<'_>,
+    ) -> Option<DepNodeIndex> {
+        if !tcx.try_force_from_dep_node(
+            *self.previous.index_to_node(index),
+            index,
+            Some(frame.index),
+            frame,
+        ) {
+            return None;
+        }
+        match self.colors.get(index) {
+            DepNodeColor::Green(index) => Some(index),
+            DepNodeColor::Red => None,
+            DepNodeColor::Unknown => {
+                if tcx.dcx().has_errors_or_delayed_bugs().is_none() {
+                    panic!("try_mark_previous_green() - forcing failed to set a color");
+                }
+                // A compilation error may leave a forced dependency uncolored.
+                // Let the compiler emit its diagnostics. It will discard this graph.
+                None
+            }
+        }
     }
 }
 
@@ -1506,7 +1547,7 @@ pub enum TaskDepsRef<'a> {
     /// New dependencies can be added to the
     /// `TaskDeps`. This is used when executing a 'normal' query
     /// (no `eval_always` modifier)
-    Allow(&'a Lock<TaskDeps>),
+    Allow(&'a ActiveTaskDeps),
     /// This is used when executing an `eval_always` query. We don't
     /// need to track dependencies for a query that's always
     /// re-executed -- but we need to know that this is an `eval_always`
@@ -1522,8 +1563,80 @@ pub enum TaskDepsRef<'a> {
     Forbid,
 }
 
+/// A positive lookup avoids locking the full recorder on repeated reads.
+/// This cache lives only as long as the task, even when the recorder is pooled.
 #[derive(Debug)]
-pub struct TaskDeps {
+pub struct ActiveTaskDeps {
+    recent: [AtomicU32; 32],
+    inner: Lock<TaskDeps>,
+}
+
+impl ActiveTaskDeps {
+    #[inline]
+    fn new(deps: TaskDeps) -> Self {
+        const { assert!(DepNodeIndex::MAX_AS_U32 < u32::MAX) };
+        Self { recent: [const { AtomicU32::new(u32::MAX) }; 32], inner: Lock::new(deps) }
+    }
+
+    #[inline]
+    fn slot(&self, index: DepNodeIndex) -> &AtomicU32 {
+        &self.recent[index.as_usize() % self.recent.len()]
+    }
+
+    #[inline]
+    fn insert(
+        &self,
+        index: DepNodeIndex,
+        pool: &Lock<Vec<ReadsRecorder>>,
+        #[cfg(debug_assertions)] forbidden: Option<&EdgeFilter>,
+    ) -> bool {
+        self.slot(index).load(Ordering::Relaxed) != index.as_u32()
+            && self.record(
+                index,
+                pool,
+                #[cfg(debug_assertions)]
+                forbidden,
+            )
+    }
+
+    // Keep allocation, pool access and the lock guard off the repeat-read path.
+    #[inline(never)]
+    fn record(
+        &self,
+        dep_node_index: DepNodeIndex,
+        pool: &Lock<Vec<ReadsRecorder>>,
+        #[cfg(debug_assertions)] forbidden: Option<&EdgeFilter>,
+    ) -> bool {
+        let mut task_deps = self.inner.lock();
+        // The unlocked probe may race with another reader. Under the lock an empty
+        // slot proves absence: every recorded read sets its slot before unlocking,
+        // and collisions never restore the empty sentinel.
+        let slot = self.slot(dep_node_index);
+        let new_read = task_deps
+            .reads
+            .insert(dep_node_index, pool, || slot.load(Ordering::Relaxed) != u32::MAX);
+        #[cfg(debug_assertions)]
+        if new_read {
+            if let Some(target) = task_deps.node
+                && let Some(forbidden_edge) = forbidden
+            {
+                let src = forbidden_edge.index_to_node.lock()[&dep_node_index];
+                if forbidden_edge.test(&src, &target) {
+                    panic!("forbidden edge {:?} -> {:?} created", src, target)
+                }
+            }
+        }
+        // Edges only accumulate. A stale match is still a duplicate, and a
+        // collision or stale miss falls back to exact membership under the lock.
+        // No task data is accessed through the slot, so relaxed ordering suffices.
+        slot.store(dep_node_index.as_u32(), Ordering::Relaxed);
+        new_read
+    }
+}
+
+#[derive(Debug)]
+struct TaskDeps {
+    whole_crate_read: bool,
     #[cfg(debug_assertions)]
     node: Option<DepNode>,
 
@@ -1537,6 +1650,7 @@ impl TaskDeps {
             #[cfg(debug_assertions)]
             node,
             reads: TaskReads::new(),
+            whole_crate_read: false,
         }
     }
 
@@ -1692,3 +1806,6 @@ impl<'tcx> TyCtxt<'tcx> {
         self.dep_kind_vtable(kind).is_eval_always
     }
 }
+
+#[cfg(test)]
+mod tests;

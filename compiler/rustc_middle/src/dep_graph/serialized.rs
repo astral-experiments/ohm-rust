@@ -7,10 +7,9 @@
 //! New and re-executed nodes are serialized on demand. When we keep the
 //! previous indices, validation marks rows to copy when the session ends.
 //!
-//! The previous graph holds the packed rows and two arrays indexed by node
-//! number. One stores node kinds and keys for validation and reverse lookup.
-//! The other locates each node's value fingerprint and edges in its row, and
-//! links nodes that share a bucket in the reverse index.
+//! The previous graph holds the packed rows and an array indexed by node number.
+//! Each entry contains the node kind and key, locates the value fingerprint and
+//! edges, and links nodes that share a bucket in the reverse index.
 //!
 //! The encoding of the dep-graph is generally designed around the fact that fixed-size
 //! reads of encoded data are generally faster than variable-sized reads. Ergo we adopt
@@ -104,10 +103,7 @@ const DEP_NODE_WIDTH_BITS: usize = DEP_NODE_SIZE / 2;
 /// marked by `DepKind::Null`.
 #[derive(Default)]
 pub struct SerializedDepGraph {
-    /// The set of all DepNodes in the graph
-    nodes: IndexVec<SerializedDepNodeIndex, DepNode>,
-    /// Locations of headers and edges inside the serialized rows. A missing row
-    /// corresponds to a null slot in `nodes`.
+    /// Nodes and the locations of their serialized edges, including null slots.
     row_index: IndexVec<SerializedDepNodeIndex, RowIndex>,
     /// The contiguous rows, followed by padding for edge reads. The ordinary
     /// graph footer supplies this padding. Empty graphs have no backing file.
@@ -126,7 +122,6 @@ pub struct SerializedDepGraph {
 impl std::fmt::Debug for SerializedDepGraph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SerializedDepGraph")
-            .field("nodes", &self.nodes)
             .field("row_index", &self.row_index)
             .field("buckets", &self.buckets)
             .field("live_node_count", &self.live_node_count)
@@ -143,36 +138,47 @@ fn fingerprint_hash(fingerprint: PackedFingerprint) -> u64 {
 fn reverse_bucket(node: &DepNode, size: usize) -> usize {
     // Mix in the kind because many queries have the same definition as their key.
     let hash = fingerprint_hash(node.key_fingerprint) as usize;
-    (hash ^ node.kind.as_usize().wrapping_mul(0x9e3779b9)) & (size - 1)
+    let kind = u32::from(node.kind.as_u16()).wrapping_mul(0x9e3779b9);
+    (hash ^ kind as usize) & (size - 1)
 }
 
-/// Index the rows by kind and key in one pass. Looking up a node compares the
-/// full key, and inserting indices in ascending order puts the last side effect
-/// with a given key first in its chain.
-fn build_reverse_index(
-    nodes: &IndexSlice<SerializedDepNodeIndex, DepNode>,
+/// Link the row just read into its reverse bucket.
+#[inline]
+fn link_row(
     rows: &mut IndexSlice<SerializedDepNodeIndex, RowIndex>,
-    count: usize,
-) -> Vec<Option<SerializedDepNodeIndex>> {
-    let mut heads: Vec<Option<SerializedDepNodeIndex>> = vec![None; count.next_power_of_two()];
-    for (index, node) in nodes.iter_enumerated() {
-        if node.kind == DepKind::Null {
-            continue;
-        }
-        let bucket = reverse_bucket(node, heads.len());
-        let mut next = heads[bucket];
-        // Side effects deliberately share their key. Keep only the latest
-        // duplicate at the head of a chain.
-        if node.kind == DepKind::SideEffect
-            && let Some(last) = next
-            && nodes[last] == *node
-        {
-            next = rows[last].next;
-        }
-        rows[index].next = next;
-        heads[bucket] = Some(index);
+    heads: &mut [Option<SerializedDepNodeIndex>],
+    index: SerializedDepNodeIndex,
+) {
+    let row = &mut rows[index];
+    let bucket = reverse_bucket(&row.node, heads.len());
+    let head = &mut heads[bucket];
+    row.next = head.replace(index);
+    if row.node.kind == DepKind::SideEffect {
+        deduplicate_side_effect(rows, head, index);
     }
-    heads
+}
+
+/// Side effects may share a key. File order differs from slot order, so
+/// preserve the highest index and unlink the other occurrence.
+#[cold]
+#[inline(never)]
+fn deduplicate_side_effect(
+    rows: &mut IndexSlice<SerializedDepNodeIndex, RowIndex>,
+    head: &mut Option<SerializedDepNodeIndex>,
+    index: SerializedDepNodeIndex,
+) {
+    let mut current = index;
+    while let Some(next) = rows[current].next {
+        if rows[next].node == rows[index].node {
+            if next.index() > index.index() {
+                *head = rows[index].next;
+            } else {
+                rows[current].next = rows[next].next;
+            }
+            return;
+        }
+        current = next;
+    }
 }
 
 impl SerializedDepGraph {
@@ -192,8 +198,8 @@ impl SerializedDepGraph {
         source: SerializedDepNodeIndex,
     ) -> impl Iterator<Item = SerializedDepNodeIndex> + Clone {
         let header = self.row_index[source];
-        let bytes_per_index = header.width as usize;
-        let edge_bytes = header.num_edges as usize * bytes_per_index;
+        let bytes_per_index = header.layout.width as usize;
+        let edge_bytes = header.layout.num_edges as usize * bytes_per_index;
         // The padding after the last edge is too short to read another index.
         let mut raw = &self.row_bytes()[header.edges_start..][..edge_bytes + DEP_NODE_PAD];
 
@@ -205,9 +211,68 @@ impl SerializedDepGraph {
         })
     }
 
+    /// Visit a packed row in order, stopping at the first dependency that cannot
+    /// be marked green. Dispatch once so the hot loop uses fixed-size loads.
+    #[inline(always)]
+    pub(super) fn try_for_each_edge(
+        &self,
+        source: SerializedDepNodeIndex,
+        visit: impl FnMut(SerializedDepNodeIndex) -> Option<()>,
+    ) -> Option<()> {
+        #[inline(always)]
+        fn walk<const WIDTH: usize>(
+            bytes: &[u8],
+            mut visit: impl FnMut(SerializedDepNodeIndex) -> Option<()>,
+        ) -> Option<()> {
+            let (edges, tail) = bytes.as_chunks::<WIDTH>();
+            debug_assert!(tail.is_empty());
+            for edge in edges {
+                let mut index = [0; DEP_NODE_SIZE];
+                index[..WIDTH].copy_from_slice(edge);
+                visit(SerializedDepNodeIndex::from_u32(u32::from_le_bytes(index)))?;
+            }
+            Some(())
+        }
+
+        let row = &self.row_index[source];
+        let bytes = &self.row_bytes()[row.edges_start..];
+        let count = row.layout.num_edges as usize;
+        match row.layout.width {
+            1 => walk::<1>(&bytes[..count], visit),
+            2 => walk::<2>(&bytes[..count * 2], visit),
+            3 => {
+                // A row has at least DEP_NODE_PAD trailing bytes, enough for
+                // an unaligned four-byte read of the last three-byte edge.
+                let mut visit = visit;
+                let mut bytes = &bytes[..count * 3 + 1];
+                while let Some(raw) = bytes.first_chunk() {
+                    let index = u32::from_le_bytes(*raw) & 0x00ff_ffff;
+                    visit(SerializedDepNodeIndex::from_u32(index))?;
+                    bytes = &bytes[3..];
+                }
+                Some(())
+            }
+            4 => walk::<4>(&bytes[..count * 4], visit),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_same_short_edges(
+        &self,
+        index: SerializedDepNodeIndex,
+        edges: &[DepNodeIndex],
+    ) -> bool {
+        match (self.row_index[index].layout.num_edges, edges) {
+            (0, []) => true,
+            (1, [edge]) => self.edge_targets_from(index).next().unwrap().as_u32() == edge.as_u32(),
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn index_to_node(&self, dep_node_index: SerializedDepNodeIndex) -> &DepNode {
-        &self.nodes[dep_node_index]
+        &self.row_index[dep_node_index].node
     }
 
     #[inline]
@@ -218,7 +283,7 @@ impl SerializedDepGraph {
         let mut next = self.buckets[reverse_bucket(dep_node, self.buckets.len())];
         let mut found = None;
         while let Some(i) = next {
-            if self.nodes[i] == *dep_node {
+            if self.row_index[i].node == *dep_node {
                 if dep_node.kind == DepKind::SideEffect {
                     return Some(i);
                 }
@@ -244,16 +309,16 @@ impl SerializedDepGraph {
         dep_node_index: SerializedDepNodeIndex,
     ) -> Fingerprint {
         let row = self.row_index[dep_node_index];
-        if row.header_len == 0 {
+        if row.layout.header_len == 0 {
             return Fingerprint::ZERO;
         }
-        self.header_at(row.edges_start - usize::from(row.header_len)).value_fingerprint()
+        self.header_at(row.edges_start - usize::from(row.layout.header_len)).value_fingerprint()
     }
 
     /// The number of dep-node indices, counting those that hold no node.
     #[inline]
     pub fn index_space_len(&self) -> usize {
-        self.nodes.len()
+        self.row_index.len()
     }
 
     #[inline]
@@ -269,18 +334,64 @@ impl SerializedDepGraph {
 
 /// Location of one serialized row. The length stored before the edges can
 /// spill out of the fixed header into a varint.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct RowIndex {
+    node: DepNode,
     edges_start: usize,
-    num_edges: u32,
-    header_len: u8,
-    width: u8,
+    layout: RowLayout,
     next: Option<SerializedDepNodeIndex>,
 }
 
+/// The width and inline count occupy the high bits of the packed header.
+/// Decode them together with the byte stride to the next row. A zero stride
+/// indicates a count stored after the header as a varint.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct RowLayout {
+    stride: u16,
+    header_len: u8,
+    width: u8,
+    num_edges: u32,
+}
+
+impl RowLayout {
+    const COUNT: usize = 1 << (SerializedNodeHeader::LEN_BITS + DEP_NODE_WIDTH_BITS);
+    const INLINE: &[Self; Self::COUNT] = &{
+        let header_len = size_of::<SerializedNodeHeader>() as u8;
+        let mut layouts =
+            [RowLayout { num_edges: 0, stride: 0, header_len, width: 0 }; Self::COUNT];
+        let mut i = 0;
+        while i < layouts.len() {
+            let width = (i & ((1 << DEP_NODE_WIDTH_BITS) - 1)) + 1;
+            layouts[i].width = width as u8;
+            if let Some(count) = (i >> DEP_NODE_WIDTH_BITS).checked_sub(1) {
+                layouts[i].num_edges = count as u32;
+                let stride = header_len as usize + width * count;
+                assert!(stride <= u16::MAX as usize);
+                layouts[i].stride = stride as u16;
+            }
+            i += 1;
+        }
+        layouts
+    };
+}
+
 impl RowIndex {
+    fn empty() -> Self {
+        Self {
+            node: DepNode {
+                kind: DepKind::Null,
+                key_fingerprint: PackedFingerprint::from(Fingerprint::ZERO),
+            },
+            edges_start: 0,
+            layout: RowLayout::default(),
+            // Empty slots are never linked. Index zero permits zero-filling this array.
+            next: Some(SerializedDepNodeIndex::from_u32(0)),
+        }
+    }
+
     fn end(self) -> usize {
-        self.edges_start + self.num_edges as usize * usize::from(self.width)
+        self.edges_start + self.layout.num_edges as usize * usize::from(self.layout.width)
     }
 }
 
@@ -308,47 +419,52 @@ impl SerializedDepGraph {
                 let edge_count = IntEncodedWithFixedSize::decode(d).0 as usize;
                 (node_max, node_count, edge_count)
             });
+        if node_count > node_max {
+            return None;
+        }
         debug!("position: {:?}", d.position());
 
         debug!(?node_count, ?edge_count);
 
-        let mut nodes = IndexVec::from_elem_n(
-            DepNode {
-                kind: DepKind::Null,
-                key_fingerprint: PackedFingerprint::from(Fingerprint::ZERO),
-            },
-            node_max,
-        );
-        let mut row_index = IndexVec::from_elem_n(RowIndex::default(), node_max);
+        let mut row_index =
+            IndexVec::<SerializedDepNodeIndex, _>::from_elem_n(RowIndex::empty(), node_max);
+        let timer = profiler.generic_activity("incr_comp_load_dep_graph_rows");
+        let mut buckets = vec![None; node_count.checked_next_power_of_two()?];
+        let data = &bytes[start..d.len()];
+        const HEADER_SIZE: usize = size_of::<SerializedNodeHeader>();
+        // For inline counts, the end of the fixed header is also the edge
+        // offset. Its distance to the next header end is in the layout table.
+        let mut header_end = HEADER_SIZE;
         for _ in 0..node_count {
-            let row_start = d.position();
-            // Decode the header for this edge; the header packs together as many of the fixed-size
-            // fields as possible to limit the number of times we update decoder state.
-            let node_header = SerializedNodeHeader { bytes: d.read_array() };
-
-            let index = node_header.index();
-
-            let node = nodes.get_mut(index)?;
-            let decoded = node_header.node();
-            if decoded.kind == DepKind::Null || node.kind != DepKind::Null {
+            let header = SerializedNodeHeader { bytes: *data.get(..header_end)?.last_chunk()? };
+            let Unpacked { index, kind, key_fingerprint, .. } = header.unpack();
+            let row = row_index.get_mut(index)?;
+            if kind == DepKind::Null || row.node.kind != DepKind::Null {
                 return None;
             }
-            *node = decoded;
-
-            // If the length of this node's edge list is small, the length is stored in the header.
-            // If it is not, we fall back to another decoder call.
-            let num_edges = node_header.len().unwrap_or_else(|| d.read_u32());
-
-            let width = node_header.bytes_per_index();
-            row_index[index] = RowIndex {
-                edges_start: d.position() - start,
-                num_edges,
-                header_len: (d.position() - row_start).try_into().unwrap(),
-                width: width as u8,
-                next: None,
-            };
-            let _ = d.read_raw_bytes(width * num_edges as usize);
+            row.node = DepNode { kind, key_fingerprint };
+            row.layout = header.layout();
+            row.edges_start = header_end;
+            if row.layout.stride == 0 {
+                std::hint::cold_path();
+                let mut len = d.split_at(start + header_end);
+                row.layout.num_edges = len.read_u32();
+                row.edges_start = len.position() - start;
+                let extra = row.edges_start - header_end;
+                row.layout.header_len = (HEADER_SIZE + extra).try_into().ok()?;
+                let extent =
+                    (row.layout.num_edges as usize).checked_mul(usize::from(row.layout.width))?;
+                header_end = row.edges_start.checked_add(extent)?.checked_add(HEADER_SIZE)?;
+            } else {
+                // The header read above bounds the offset by the length of a slice.
+                header_end += usize::from(row.layout.stride);
+            }
+            link_row(&mut row_index, &mut buckets, index);
         }
+        // Each header read bounds the preceding edge list. Bound the final
+        // list too and resume decoding the footer after the rows.
+        let _ = d.read_raw_bytes(header_end - HEADER_SIZE);
+        drop(timer);
         let padded_end = d.position() + DEP_NODE_PAD;
         let mut total = 0;
         for _ in 0..DepKind::NUM_VARIANTS {
@@ -356,17 +472,12 @@ impl SerializedDepGraph {
         }
         debug_assert_eq!(total, node_count);
         let session_count = d.read_u64();
-        let buckets = {
-            let _timer = profiler.generic_activity("incr_comp_load_dep_graph_reverse_index");
-            build_reverse_index(&nodes, &mut row_index, node_count)
-        };
         // On Windows finish reading the old file before replacing it.
         #[cfg(windows)]
         let rows = slice_owned(bytes[start..padded_end].to_vec(), |data| &data[..]);
         #[cfg(not(windows))]
         let rows = slice_owned(bytes, |data| &data[start..padded_end]);
         Some(Arc::new(Self {
-            nodes,
             row_index,
             rows: Some(rows),
             buckets,
@@ -461,8 +572,18 @@ impl SerializedNodeHeader {
     }
 
     #[inline]
+    fn head(&self) -> u16 {
+        u16::from_le_bytes(self.bytes[..2].try_into().unwrap())
+    }
+
+    #[inline]
+    fn layout(&self) -> RowLayout {
+        RowLayout::INLINE[usize::from(self.head()) >> Self::KIND_BITS]
+    }
+
+    #[inline]
     fn unpack(&self) -> Unpacked {
-        let head = u16::from_le_bytes(self.bytes[..2].try_into().unwrap());
+        let head = self.head();
         let index = u32::from_le_bytes(self.bytes[2..6].try_into().unwrap());
         let key_fingerprint = self.bytes[6..22].try_into().unwrap();
         let value_fingerprint = self.bytes[22..].try_into().unwrap();
@@ -587,10 +708,10 @@ impl EncoderState {
         index_check: bool,
         reuse_rows: bool,
     ) -> Self {
-        // Reserving the old index space lets a verified node keep its packed
-        // edges. Reclaim holes left by removed nodes once one in five slots
-        // is vacant. The first graph also uses compact, sequential allocation.
-        let slot_limit = previous.live_node_count + previous.live_node_count / 4;
+        // Preserving previous indices lets us copy verified rows verbatim.
+        // Even replacing every key can fit in two generations of slots when
+        // we refill holes. Compact once the graph has shrunk below half full.
+        let slot_limit = previous.live_node_count.saturating_mul(2);
         let retain_indices =
             reuse_rows && !record_stats && previous.index_space_len() <= slot_limit;
         let retained_rows = if retain_indices {
@@ -622,6 +743,27 @@ impl EncoderState {
 
     #[inline]
     fn next_index(&self, local: &mut LocalEncoderState) -> DepNodeIndex {
+        loop {
+            let index = self.batch_index(local);
+            // Slots before the old end are either the two singleton nodes
+            // (installed before reservation) or candidates for reclamation.
+            if index.as_usize() >= self.retained_rows.len()
+                || index.as_u32() <= DepNodeIndex::FOREVER_RED_NODE.as_u32()
+                || self
+                    .previous
+                    .index_to_node(SerializedDepNodeIndex::from_u32(index.as_u32()))
+                    .kind
+                    == DepKind::Null
+            {
+                return index;
+            }
+            local.next_node_index += 1;
+            local.remaining_node_index -= 1;
+        }
+    }
+
+    #[inline]
+    fn batch_index(&self, local: &mut LocalEncoderState) -> DepNodeIndex {
         if local.remaining_node_index == 0 {
             const COUNT: u32 = 256;
 
@@ -694,7 +836,10 @@ impl EncoderState {
         let start = encoder.position();
         encoder.emit_raw_bytes(&local.encoder.data);
         if let Some(index) = &self.seek_index {
-            index.lock().record_chunk(start, &mut local.seek_offsets, &mut local.seek_roots);
+            // New nodes precede the worker's next index. Re-executed nodes
+            // can also occupy any of the previous session's reserved slots.
+            let slots = self.retained_rows.len().max(local.next_node_index as usize);
+            index.lock().record_chunk(start, slots, &mut local.seek_offsets, &mut local.seek_roots);
         }
         local.encoder.data.clear();
     }
@@ -762,7 +907,7 @@ impl EncoderState {
 
         let mut encoder = self.file.lock().take().unwrap();
 
-        let mut kind_stats: Vec<u32> = iter::repeat_n(0, DepKind::NUM_VARIANTS).collect();
+        let mut kind_stats = [0; DepKind::NUM_VARIANTS];
 
         let mut node_max = 0;
         let mut node_count = 0;
@@ -821,38 +966,47 @@ impl EncoderState {
     fn copy_retained_rows(
         &self,
         encoder: &mut FileEncoder<'_>,
-        kinds: &mut [u32],
+        kinds: &mut [u32; DepKind::NUM_VARIANTS],
     ) -> (usize, usize) {
-        let mut seek = self.seek_index.as_ref().map(|s| s.lock());
-        if let Some(seek) = &mut seek {
-            seek.reserve_slots(self.retained_rows.len());
-        }
         let bytes = self.previous.row_bytes();
-        let (mut offset, mut run_start) = (0, 0);
+        let mut run = 0..0;
+        let mut run_offset = encoder.position();
         let (mut nodes, mut edges) = (0, 0);
-        for _ in 0..self.previous.live_node_count {
-            let start = offset;
-            let header = self.previous.header_at(start);
-            let index = header.index();
-            let row = self.previous.row_index[index];
-            offset = row.end();
-            if !self.retained_rows[index].load(Ordering::Relaxed) {
-                if run_start != start {
-                    encoder.emit_raw_bytes(&bytes[run_start..start]);
-                }
-                run_start = offset;
-                continue;
+        // Visit the decoded rows and their colors in slot order. Parallel writes
+        // and reused slots can put adjacent indices in different parts of the file.
+        // Only join rows whose byte ranges are contiguous.
+        let mut append = |row: &RowIndex| {
+            let start = row.edges_start - usize::from(row.layout.header_len);
+            if start != run.end {
+                encoder.emit_raw_bytes(&bytes[run.clone()]);
+                run.start = start;
+                run_offset = encoder.position();
             }
-            let node = header.node();
+            run.end = row.end();
             nodes += 1;
-            edges += row.num_edges as usize;
-            kinds[node.kind.as_usize()] += 1;
-            if let Some(seek) = &mut seek {
-                let position = encoder.position() + (start - run_start);
-                seek.record_node(node, DepNodeIndex::from_u32(index.as_u32()), position);
+            edges += row.layout.num_edges as usize;
+            kinds[row.node.kind.as_usize()] += 1;
+            run_offset + (start - run.start)
+        };
+
+        let rows = self.previous.row_index.iter_enumerated().zip(self.retained_rows.iter());
+        if let Some(seek) = &self.seek_index {
+            seek.lock().record_retained(rows.map(|((index, row), retained)| {
+                if retained.load(Ordering::Relaxed) {
+                    let offset = append(row);
+                    Some((DepNodeIndex::from_u32(index.as_u32()), &row.node, offset))
+                } else {
+                    None
+                }
+            }));
+        } else {
+            for ((_, row), retained) in rows {
+                if retained.load(Ordering::Relaxed) {
+                    append(row);
+                }
             }
         }
-        encoder.emit_raw_bytes(&bytes[run_start..offset]);
+        encoder.emit_raw_bytes(&bytes[run]);
         (nodes, edges)
     }
 
@@ -952,12 +1106,18 @@ impl GraphEncoder {
     }
 
     /// Called after allocating the two singleton nodes and before any
-    /// parallel work. New keys take slots beyond the previous index space.
+    /// parallel work. When over a fifth of the slots are vacant, give
+    /// each worker a disjoint range to fill before growing the index space.
     pub(super) fn reserve_previous_indices(&self) {
         self.status.local.borrow_mut().remaining_node_index = 0;
-        self.status
-            .next_node_index
-            .store(self.status.retained_rows.len() as u64, Ordering::Relaxed);
+        let slots = self.status.retained_rows.len();
+        let live = self.status.previous.live_node_count;
+        let start = if slots > live + live / 4 {
+            u64::from(DepNodeIndex::FOREVER_RED_NODE.as_u32()) + 1
+        } else {
+            slots as u64
+        };
+        self.status.next_node_index.store(start, Ordering::Relaxed);
     }
 
     #[inline]
