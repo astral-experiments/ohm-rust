@@ -929,6 +929,7 @@ fn resolver_for_lowering_raw<'tcx>(
 
     // Don't mutate the cstore or stable crate id map from here on.
     tcx.untracked().freeze_cstore();
+    tcx.untracked().publish_path_hashes(CStore::from_tcx(tcx).def_path_hash_columns());
 
     let ResolverOutputs {
         global_ctxt: untracked_resolutions,
@@ -1113,6 +1114,7 @@ pub fn create_and_enter_global_ctxt<T, F: for<'tcx> FnOnce(TyCtxt<'tcx>) -> T>(
 
     let stable_crate_ids = FreezeLock::new(StableCrateIdMap::default());
     let untracked = Untracked {
+        resolved_paths: Default::default(),
         cstore,
         source_span: AppendOnlyIndexVec::new(),
         definitions,
@@ -1253,6 +1255,26 @@ fn analysis_interfaces(tcx: TyCtxt<'_>, (): ()) {
     // This is needed since the `hir_id_validator::check_crate` call above is not guaranteed
     // to use `hir_crate_items`.
     tcx.ensure_done().hir_crate_items(());
+
+    if tcx.sess.opts.unstable_opts.public_api_hash
+        && tcx.dep_graph.is_fully_enabled()
+        && tcx.crate_types() == [CrateType::Rlib]
+        && (!tcx.codegen_output_mode(()).0 || tcx.sess.opts.unstable_opts.embed_metadata)
+    {
+        // These queries allocate definition indices for captured lifetimes and anonymous
+        // associated types. Visit their owners in HIR order before interface checking can
+        // allocate the same definitions in a different order during incremental compilation.
+        // Native rlibs with embedded metadata can reuse the same item prefix.
+        for opaque in tcx.hir_crate_items(()).opaques() {
+            let owner = tcx.local_def_id_to_hir_id(opaque).owner;
+            let _ = tcx.resolve_bound_vars(owner);
+            if tcx.def_kind(owner) == rustc_hir::def::DefKind::AssocFn {
+                let container = tcx.local_parent(owner.def_id);
+                let _ =
+                    tcx.associated_types_for_impl_traits_in_trait_or_impl(container.to_def_id());
+            }
+        }
+    }
 
     rustc_passes::delegation::check_glob_and_list_delegations_target_expr(tcx);
 
