@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::hash::{BuildHasher, Hash};
 
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::{InlineAttr, Linkage};
 use rustc_data_structures::base_n::{BaseNString, CASE_INSENSITIVE, ToBaseN};
 use rustc_data_structures::fingerprint::Fingerprint;
@@ -264,6 +265,26 @@ impl<'tcx> MonoItem<'tcx> {
             return InstantiationMode::GloballyShared { may_conflict: true };
         }
 
+        // The built-in Clone and PartialEq derives mark even large matches over enum
+        // variants as #[inline]. At -O1 LLVM often emits an out-of-line copy in each
+        // caller CGU, making edits to the generated method invalidate them all.
+        // Keep one instantiation per crate when the method is large.
+        if tcx.sess.opts.unstable_opts.ohm_split_large_cgus
+            && tcx.sess.opts.incremental.is_some()
+            && tcx.sess.opts.optimize == OptLevel::Less
+            && matches!(codegen_fn_attrs.inline, InlineAttr::Hint)
+            && let InstanceKind::Item(method) = instance.def
+            && !self.is_generic_fn()
+            && let Some(parent) = tcx.trait_impl_of_assoc(method)
+            && (tcx.is_lang_item(tcx.impl_trait_id(parent), LangItem::PartialEq)
+                || tcx.is_lang_item(tcx.impl_trait_id(parent), LangItem::Clone))
+            && tcx.is_automatically_derived(parent)
+            && (method.is_local() || tcx.is_mir_available(method))
+            && self.size_estimate(tcx) >= 128
+        {
+            return InstantiationMode::GloballyShared { may_conflict: true };
+        }
+
         // The fallthrough case is to generate LocalCopy for all optimized builds, and
         // GloballyShared with conflict prevention when optimizations are disabled.
         match tcx.sess.opts.optimize {
@@ -388,6 +409,10 @@ pub struct CodegenUnit<'tcx> {
     /// as well as the crate name and disambiguator.
     name: Symbol,
 
+    /// Logical identity for partition placement, without the compiler-specific crate identity
+    /// needed to keep artifact and symbol names unique.
+    partition_key: Symbol,
+
     /// Symbol name for this CGU. Backend may emit symbols prefixed with this name
     /// and assume uniqueness.
     symbol_name: Option<Symbol>,
@@ -448,6 +473,7 @@ impl<'tcx> CodegenUnit<'tcx> {
     pub fn new(name: Symbol) -> CodegenUnit<'tcx> {
         CodegenUnit {
             name,
+            partition_key: name,
             symbol_name: None,
             items: Default::default(),
             size_estimate: 0,
@@ -462,6 +488,14 @@ impl<'tcx> CodegenUnit<'tcx> {
 
     pub fn set_name(&mut self, name: Symbol) {
         self.name = name;
+    }
+
+    pub fn partition_key(&self) -> Symbol {
+        self.partition_key
+    }
+
+    pub fn set_partition_key(&mut self, key: Symbol) {
+        self.partition_key = key;
     }
 
     pub fn is_primary(&self) -> bool {
