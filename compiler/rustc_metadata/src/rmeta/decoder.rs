@@ -242,6 +242,8 @@ pub(crate) struct CrateMetadata {
     // --- Some data pre-decoded from the metadata blob, usually for performance ---
     /// Data about the top-level items in a crate, as well as various crate-level metadata.
     pub(super) root: CrateRoot,
+    /// Whether consumers can cheaply track this input by its whole-crate hash.
+    pub(super) forward_whole_crate_reads: bool,
     /// Crate-level metadata that is not in the SVH.
     unhashed: CrateRootUnhashed,
     trait_impls: Vec<TraitGroup>,
@@ -928,6 +930,25 @@ impl MetadataBlob {
     pub(crate) fn get_root_unhashed(&self) -> CrateRootUnhashed {
         let pos = self.unhashed_pos();
         LazyValue::<CrateRootUnhashed>::from_position(pos).decode(self)
+    }
+
+    pub(crate) fn get_root_with_incremental_paths(
+        &self,
+    ) -> (CrateRootUnhashed, Option<rustc_hir::def_path_hash_map::ExternalDefPaths>) {
+        use super::INCREMENTAL_PATHS;
+        use super::def_path_hash_map::{decode_bytes, decode_map};
+        let mut d = self.decoder(self.unhashed_pos().get());
+        let root = CrateRootUnhashed::decode(&mut d);
+        let len = INCREMENTAL_PATHS.len();
+        if d.opaque.remaining() < len || d.read_raw_bytes(len) != INCREMENTAL_PATHS {
+            return (root, None);
+        }
+        let paths = rustc_hir::def_path_hash_map::ExternalDefPaths {
+            id: StableCrateId::decode(&mut d),
+            hashes: decode_bytes(&mut d),
+            indices: decode_map(&mut d),
+        };
+        (root, Some(paths))
     }
 
     pub(crate) fn get_dep_extra_filenames(&self) -> IndexVec<CrateNum, String> {
@@ -2186,6 +2207,20 @@ impl CrateMetadata {
                     stable_id,
                     ..
                 } = source_file_to_import;
+                // Compute both identities before applying consumer-side remapping.
+                // Forwarded files may belong to another crate. Only re-key a file
+                // if its original ID confirms this supplier owns it.
+                let incremental_id = if let Some(paths) =
+                    tcx.untracked().suppliers.read().get(self.cnum)
+                    && stable_id
+                        == rustc_span::StableSourceFileId::from_filename_for_export(
+                            &name,
+                            self.root.stable_crate_id,
+                        ) {
+                    rustc_span::StableSourceFileId::from_filename_for_export(&name, paths.id)
+                } else {
+                    stable_id
+                };
 
                 // If this file is under $sysroot/lib/rustlib/src/
                 // and the user wish to simulate remapping with -Z simulate-remapped-rust-src-base,
@@ -2239,6 +2274,7 @@ impl CrateMetadata {
                     src_hash,
                     checksum_hash,
                     stable_id,
+                    incremental_id,
                     normalized_source_len.to_u32(),
                     unnormalized_source_len,
                     self.cnum,
@@ -2300,6 +2336,7 @@ impl CrateMetadata {
 
 impl CrateMetadata {
     pub(crate) fn new(
+        sysroot_lib_dir: &std::path::Path,
         blob: MetadataBlob,
         root: CrateRoot,
         unhashed: CrateRootUnhashed,
@@ -2347,7 +2384,14 @@ impl CrateMetadata {
         // that does not copy any data. It just does some data verification.
         let def_path_hash_map = root.def_path_hash_map.decode(&blob);
 
+        // Cargo compiles registry dependencies separately for check and build.
+        // When their hashes change between stages, per-query fingerprints let
+        // callers stay green. Proc macros and sysroot libraries serve both stages.
+        let forward_whole_crate_reads = !root.public_api_hash_opt_enabled
+            && (root.is_proc_macro_crate()
+                || source.paths().any(|path| path.parent() == Some(sysroot_lib_dir)));
         CrateMetadata {
+            forward_whole_crate_reads,
             blob,
             root,
             unhashed,
