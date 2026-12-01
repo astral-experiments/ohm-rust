@@ -233,6 +233,12 @@ impl LocalExpnId {
         HygieneData::with(|data| data.local_expn_data(self).clone())
     }
 
+    /// Returns the invocation span recorded for this local expansion.
+    #[inline]
+    pub fn call_site(self) -> Span {
+        HygieneData::with(|data| data.local_expn_data(self).call_site)
+    }
+
     #[inline]
     pub fn to_expn_id(self) -> ExpnId {
         ExpnId { krate: LOCAL_CRATE, local_id: self.as_raw() }
@@ -923,6 +929,18 @@ impl SyntaxContext {
         HygieneData::with(|data| data.expn_data(data.outer_expn(self)).clone())
     }
 
+    /// Returns the call site for a local attribute whose expansion parent is the root.
+    #[inline]
+    pub fn outer_local_attr_call_site(self) -> Option<Span> {
+        HygieneData::with(|data| {
+            let id = data.outer_expn(self).as_local()?;
+            let expansion = data.local_expn_data(id);
+            (expansion.parent == ExpnId::root()
+                && matches!(expansion.kind, ExpnKind::Macro(MacroKind::Attr, _)))
+            .then_some(expansion.call_site)
+        })
+    }
+
     #[inline]
     pub(crate) fn dollar_crate_name(self) -> Symbol {
         HygieneData::with(|data| data.syntax_context_data[self.0 as usize].dollar_crate_name)
@@ -1126,6 +1144,36 @@ impl ExpnData {
     #[inline]
     pub fn is_root(&self) -> bool {
         matches!(self.kind, ExpnKind::Root)
+    }
+
+    fn uses_metadata_coordinates(&self) -> bool {
+        // A derive expands once for the attribute and once for each trait it names.
+        matches!(
+            self.kind,
+            ExpnKind::Desugaring(DesugaringKind::Await)
+                | ExpnKind::Macro(MacroKind::Attr, sym::derive)
+                | ExpnKind::Macro(MacroKind::Derive, _)
+        )
+    }
+
+    /// The local identity of a source-written derive or `.await` includes the byte distance
+    /// from its enclosing definition. Metadata stores its span without that parent. Use
+    /// the encoded coordinates when assigning its exported identity, keeping the
+    /// owner as a discriminator for expansions at identical source locations.
+    pub fn metadata_hash(&self, local: ExpnHash, hcx: &mut impl StableHashCtxt) -> ExpnHash {
+        if hcx.hashes_metadata_spans()
+            && self.uses_metadata_coordinates()
+            && self.def_site.parent().is_none()
+            && self.call_site.ctxt().is_root()
+            && let Some(parent) = self.call_site.parent()
+        {
+            let mut hasher = StableHasher::new();
+            self.stable_hash(hcx, &mut hasher);
+            parent.stable_hash(hcx, &mut hasher);
+            ExpnHash::new(local.stable_crate_id(), hasher.finish())
+        } else {
+            local
+        }
     }
 
     #[inline]
@@ -1606,6 +1654,34 @@ fn update_disambiguator(expn_data: &mut ExpnData, mut hcx: impl StableHashCtxt) 
     ExpnHash::new(LOCAL_CRATE.as_def_id().to_stable_hash_key(&mut hcx).stable_crate_id(), expn_hash)
 }
 
+impl HygieneData {
+    #[inline]
+    fn expn_hash_input(&self, id: ExpnId, for_metadata: bool) -> (ExpnHash, Option<LocalExpnId>) {
+        let hash = self.expn_hash(id);
+        if for_metadata
+            && let Some(local) = id.as_local()
+            && let Some(data) = &self.local_expn_data[local]
+            && data.uses_metadata_coordinates()
+        {
+            (hash, Some(local))
+        } else {
+            (hash, None)
+        }
+    }
+}
+
+// Hash the expansion outside the hygiene lock because its own contexts may need the lock.
+#[inline]
+fn hash_expansion(
+    (hash, site): (ExpnHash, Option<LocalExpnId>),
+    hcx: &mut impl StableHashCtxt,
+) -> Fingerprint {
+    match site {
+        Some(site) => site.expn_data().metadata_hash(hash, hcx).0,
+        None => hash.0,
+    }
+}
+
 impl StableHash for SyntaxContext {
     fn stable_hash<Hcx: StableHashCtxt>(&self, hcx: &mut Hcx, hasher: &mut StableHasher) {
         const TAG_EXPANSION: u8 = 0;
@@ -1620,9 +1696,9 @@ impl StableHash for SyntaxContext {
             hcx.assert_default_stable_hash_controls("ExpnId");
             let (hash, transparency) = HygieneData::with(|data| {
                 let (expn_id, transparency) = data.outer_mark(*self);
-                (data.expn_hash(expn_id).0, transparency)
+                (data.expn_hash_input(expn_id, hcx.hashes_metadata_spans()), transparency)
             });
-            hash.stable_hash(hcx, hasher);
+            hash_expansion(hash, hcx).stable_hash(hcx, hasher);
             transparency.stable_hash(hcx, hasher);
         }
     }
@@ -1635,7 +1711,9 @@ impl StableHash for ExpnId {
             // Avoid fetching TLS storage for a trivial often-used value.
             Fingerprint::ZERO
         } else {
-            self.expn_hash().0
+            let input =
+                HygieneData::with(|data| data.expn_hash_input(*self, hcx.hashes_metadata_spans()));
+            hash_expansion(input, hcx)
         };
 
         hash.stable_hash(hcx, hasher);
