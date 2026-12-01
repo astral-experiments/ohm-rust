@@ -95,6 +95,7 @@ jobs:
 
           "$stage0_cargo" test --locked --manifest-path src/bootstrap/Cargo.toml pgo_
           "$stage0_cargo" test --locked --manifest-path src/bootstrap/Cargo.toml copy_link_tests
+          "$stage0_cargo" test --locked --manifest-path src/bootstrap/Cargo.toml allocator_features
           "$stage0_cargo" test --locked -p opt-dist
 
       - name: Run trait-solver regressions
@@ -223,3 +224,9 @@ jobs:
             python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true \
               --set rust.lto=off test --stage 1 "${selected[@]}"
           fi
+
+      - name: Run mimalloc huge-page defaults regression
+        if: runner.os == 'Linux'
+        run: >-
+          python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
+          --set rust.lto=off --set rust.mimalloc=true test --stage 1 tests/run-make/mimalloc-thp
