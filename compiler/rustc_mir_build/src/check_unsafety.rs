@@ -357,6 +357,7 @@ impl<'a, 'tcx> Visitor<'a, 'tcx> for UnsafetyVisitor<'a, 'tcx> {
             | ExprKind::Literal { .. }
             | ExprKind::NamedConst { .. }
             | ExprKind::NonHirLiteral { .. }
+            | ExprKind::LiteralArray { .. }
             | ExprKind::ZstLiteral { .. }
             | ExprKind::ConstParam { .. }
             | ExprKind::ConstBlock { .. }
@@ -1054,6 +1055,15 @@ pub(crate) fn check_unsafety(tcx: TyCtxt<'_>, def: LocalDefId) {
     assert!(!tcx.is_typeck_child(def.to_def_id()));
     // Also, don't safety check custom MIR
     if find_attr!(tcx, def, CustomMir(..) => ()).is_some() {
+        return;
+    }
+
+    // A direct literal cannot contain unsafe operations or unused unsafe blocks.
+    // Keep building MIR here, as the regular checker does after building THIR.
+    if !tcx.sess.opts.unstable_opts.no_steal_thir
+        && crate::builder::literal_const_info(tcx, def).is_some()
+    {
+        tcx.ensure_done().mir_built(def);
         return;
     }
 

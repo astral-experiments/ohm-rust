@@ -57,6 +57,11 @@ pub(crate) fn as_constant_inner<'tcx>(
 
             ConstOperand { span, user_ty: None, const_ }
         }
+        ExprKind::LiteralArray { alloc_id } => ConstOperand {
+            span,
+            user_ty: None,
+            const_: Const::Val(ConstValue::Indirect { alloc_id, offset: Size::ZERO }, ty),
+        },
         ExprKind::NonHirLiteral { lit, ref user_ty } => {
             let user_ty = user_ty.as_ref().and_then(push_cuta);
 
@@ -142,7 +147,10 @@ pub(crate) fn as_constant_inner<'tcx>(
 }
 
 #[instrument(skip(tcx, lit_input))]
-fn lit_to_mir_constant<'tcx>(tcx: TyCtxt<'tcx>, lit_input: LitToConstInput<'tcx>) -> Const<'tcx> {
+pub(crate) fn lit_to_mir_constant<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    lit_input: LitToConstInput<'tcx>,
+) -> Const<'tcx> {
     let LitToConstInput { lit, ty, neg } = lit_input;
 
     let ty = ty.expect("type of literal must be known at this point");
@@ -174,20 +182,16 @@ fn lit_to_mir_constant<'tcx>(tcx: TyCtxt<'tcx>, lit_input: LitToConstInput<'tcx>
         (ast::LitKind::ByteStr(byte_sym, _), ty::Ref(_, inner_ty, _))
             if matches!(inner_ty.kind(), ty::Slice(_)) =>
         {
-            let data = byte_sym.as_byte_str();
-            let len = data.len();
-            let allocation = tcx.allocate_bytes_dedup(data, CTFE_ALLOC_SALT);
+            let (allocation, len) = tcx.allocate_byte_symbol_dedup(byte_sym, CTFE_ALLOC_SALT);
             ConstValue::Slice { alloc_id: allocation, meta: len.try_into().unwrap() }
         }
         (ast::LitKind::ByteStr(byte_sym, _), ty::Ref(_, inner_ty, _)) if inner_ty.is_array() => {
-            let id = tcx.allocate_bytes_dedup(byte_sym.as_byte_str(), CTFE_ALLOC_SALT);
+            let (id, _) = tcx.allocate_byte_symbol_dedup(byte_sym, CTFE_ALLOC_SALT);
             ConstValue::Scalar(Scalar::from_pointer(id.into(), &tcx))
         }
         (ast::LitKind::CStr(byte_sym, _), ty::Ref(_, inner_ty, _)) if matches!(inner_ty.kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), LangItem::CStr)) =>
         {
-            let data = byte_sym.as_byte_str();
-            let len = data.len();
-            let allocation = tcx.allocate_bytes_dedup(data, CTFE_ALLOC_SALT);
+            let (allocation, len) = tcx.allocate_byte_symbol_dedup(byte_sym, CTFE_ALLOC_SALT);
             ConstValue::Slice { alloc_id: allocation, meta: len.try_into().unwrap() }
         }
         (ast::LitKind::Byte(n), ty::Uint(ty::UintTy::U8)) => {
