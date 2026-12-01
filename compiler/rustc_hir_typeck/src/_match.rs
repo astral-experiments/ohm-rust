@@ -12,6 +12,7 @@ use rustc_trait_selection::traits::{
 use tracing::{debug, instrument};
 
 use crate::coercion::CoerceMany;
+use crate::pat::PatOrigin;
 use crate::{Diverges, Expectation, FnCtxt, GatherLocalsVisitor, Needs};
 
 impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
@@ -42,11 +43,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let scrut_diverges = self.diverges.replace(Diverges::Maybe);
 
         // #55810: Type check patterns first so we get types for all bindings.
-        let scrut_span = scrut.span.find_ancestor_inside(expr.span).unwrap_or(scrut.span);
+        let origin = PatOrigin::Expr { expr: scrut, enclosing: expr.span };
         for arm in arms {
             GatherLocalsVisitor::gather_from_arm(self, arm);
 
-            self.check_pat_top(arm.pat, scrutinee_ty, Some(scrut_span), Some(scrut), None);
+            self.check_pat_top(arm.pat, scrutinee_ty, origin, None);
         }
 
         // Now typecheck the blocks.
@@ -161,13 +162,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         // we can emit a better note. Rather than pointing
         // at a diverging expression in an arbitrary arm,
         // we can point at the entire `match` expression
-        if let (Diverges::Always { .. }, hir::MatchSource::Normal) = (all_arms_diverge, match_src) {
-            all_arms_diverge = Diverges::Always {
-                span: expr.span,
-                custom_note: Some(
-                    "any code following this `match` expression is unreachable, as all arms diverge",
-                ),
-            };
+        if let (Diverges::Always(_), hir::MatchSource::Normal) = (all_arms_diverge, match_src) {
+            all_arms_diverge = Diverges::always_with_note(
+                expr.span,
+                "any code following this `match` expression is unreachable, as all arms diverge",
+            );
         }
 
         // We won't diverge unless the scrutinee or all arms diverge.
@@ -341,7 +340,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             && let ExprKind::Block(block, _) = then_expr.kind
             // Refutability checks occur on the MIR, so we approximate it here by checking
             // if we have an enum with a single variant or a struct in the pattern.
-            && let PatKind::TupleStruct(qpath, ..) | PatKind::Struct(qpath, ..) = pat.kind
+            && let PatKind::TupleStruct(qpath, ..) | PatKind::Struct(&hir::StructQPath { qpath, .. }, ..) = pat.kind
             && let hir::QPath::Resolved(_, path) = qpath
         {
             match path.res {
