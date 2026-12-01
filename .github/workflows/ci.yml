@@ -281,7 +281,7 @@ jobs:
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
           --set rust.lto=off test --stage 1 compiler/rustc_lint --test-args lint_tool_prefix_
 
-      - name: Run tool lint diagnostic tests
+      - name: Run tool lint and imported macro diagnostic tests
         run: >-
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
           --set rust.lto=off test --stage 1
@@ -289,6 +289,7 @@ jobs:
           tests/ui/lint/command-line-register-unknown-lint-tool.rs
           tests/ui/lint/known-tool-in-submodule/root.rs
           tests/ui/lint/register-tool-lint.rs
+          tests/ui/macros/imported-rule-checks.rs
           tests/ui/lint/lint-renamed-cmdline.rs
           tests/ui/lint/lint-removed-cmdline.rs
 
@@ -299,7 +300,11 @@ jobs:
           --compiletest-rustc-args=-Zthreads=8
           --compiletest-rustc-args=-Zincremental-verify-ich
           tests/incremental/hygiene tests/incremental/derive_macro_expansion
+          tests/incremental/repeated-token-tree-tail.rs
+          tests/incremental/forward-metavariable-sequence.rs
           tests/incremental/promote-cached-query-value.rs
+          tests/ui/macros/required-token.rs
+          tests/ui/macros/required-token-errors.rs
           tests/incremental/forward-cached-query-value.rs
 
       - name: Run retained allocation and check-index tests
@@ -366,6 +371,7 @@ jobs:
             tests/run-make/ohm-macro-helper-cgus
             tests/run-make/ohm-cgu-version-stability
             tests/run-make/test-harness-exact-filter
+            tests/run-make/incremental-matches-expansion
             tests/run-make/parallel-query-depth-limits
             tests/run-make/incremental-derive-call-site
             tests/run-make/incremental-declaration-locations
