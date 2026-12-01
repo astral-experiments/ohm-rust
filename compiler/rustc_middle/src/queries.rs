@@ -668,6 +668,15 @@ rustc_queries! {
         desc { "elaborating drops for `{}`", tcx.def_path_str(key) }
     }
 
+    /// A coroutine body and its computed layout, before state-machine lowering.
+    query mir_coroutine_layout_prepared(key: LocalDefId) -> &'tcx Steal<(
+        mir::Body<'tcx>,
+        Option<mir::CoroutineLayoutPreparation<'tcx>>,
+    )> {
+        no_hash
+        desc { "preparing the runtime layout of coroutine `{}`", tcx.def_path_str(key) }
+    }
+
     query mir_for_ctfe(
         key: DefId
     ) -> &'tcx mir::Body<'tcx> {
@@ -709,6 +718,24 @@ rustc_queries! {
         desc { "coroutine witness types for `{}`", tcx.def_path_str(key) }
         cache_on_disk
         separate_provide_extern
+    }
+
+    /// The final coroutine layout and drop kind, independent of its executable MIR.
+    query mir_coroutine_runtime_info(key: DefId) -> Option<&'tcx mir::CoroutineRuntimeInfo<'tcx>> {
+        arena_cache
+        desc { "computing the runtime layout of coroutine `{}`", tcx.def_path_str(key) }
+        cache_on_disk
+        separate_provide_extern
+    }
+
+    /// Projects the state representation without debug names or source locations.
+    query mir_coroutine_codegen_layout(key: DefId) -> Option<mir::CoroutineCodegenLayout<'tcx>> {
+        desc { "projecting the codegen layout of coroutine `{}`", tcx.def_path_str(key) }
+    }
+
+    /// Projects state names and the declaration locations enabled by the debug policy.
+    query mir_coroutine_debug_info(key: DefId) -> Option<mir::CoroutineDebugInfo<'tcx>> {
+        desc { "projecting the debug information of coroutine `{}`", tcx.def_path_str(key) }
     }
 
     query check_coroutine_obligations(key: LocalDefId) -> Result<(), ErrorGuaranteed> {
@@ -1324,6 +1351,12 @@ rustc_queries! {
             "computing (transitive) callees of `{}` that may recurse",
             tcx.def_path_str(key),
         }
+        cache_on_disk
+    }
+
+    /// Whether the prepared coroutine may need call-site diagnostics from forced inlining.
+    query coroutine_has_forced_inline_calls(key: LocalDefId) -> bool {
+        desc { "checking for forced inlining in coroutine `{}`", tcx.def_path_str(key) }
         cache_on_disk
     }
 
