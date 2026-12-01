@@ -54,7 +54,9 @@ use rustc_expand::base::{DeriveResolution, SyntaxExtension, SyntaxExtensionKind}
 use rustc_feature::{BUILTIN_ATTRIBUTES, Features};
 use rustc_hir::def::Namespace::{self, *};
 use rustc_hir::def::{self, CtorOf, DefKind, MacroKinds, NonMacroAttrKind, PerNS};
-use rustc_hir::def_id::{CRATE_DEF_ID, CrateNum, DefId, LOCAL_CRATE, LocalDefId, LocalDefIdMap};
+use rustc_hir::def_id::{
+    CRATE_DEF_ID, CrateNum, DefId, LOCAL_CRATE, LocalDefId, LocalDefIdMap, VisibilityDefId,
+};
 use rustc_hir::definitions::{PerParentDisambiguatorState, PerParentDisambiguatorsMap};
 use rustc_hir::{PrimTy, TraitCandidate};
 use rustc_index::bit_set::DenseBitSet;
@@ -1415,6 +1417,7 @@ pub struct Resolver<'ra, 'tcx> {
     local_module_map: FxIndexMap<LocalDefId, LocalModule<'ra>>,
     /// Lazily populated cache of modules loaded from external crates.
     extern_module_map: RwLock<FxIndexMap<DefId, ExternModule<'ra>>>,
+    private_module_resolutions: RwLock<FxHashMap<DefId, ResolutionTable<'ra>>>,
 
     /// Maps glob imports to the names of items actually imported.
     glob_map: FxIndexMap<LocalDefId, FxIndexSet<Symbol>>,
@@ -1851,6 +1854,7 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             local_modules,
             local_module_map,
             extern_module_map: Default::default(),
+            private_module_resolutions: Default::default(),
 
             glob_map: Default::default(),
             maybe_unused_trait_imports: Default::default(),
@@ -1998,6 +2002,10 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             expn_that_defined,
             visibilities_for_hashing: self.visibilities_for_hashing,
             effective_visibilities,
+            #[allow(rustc::potential_query_instability, reason = "existence is order independent")]
+            has_opaque_macros: self.local_macro_map.values().any(|ext| {
+                matches!(&ext.kind, SyntaxExtensionKind::MacroRules(expander) if expander.is_opaque())
+            }),
             macro_reachable_adts: self.macro_reachable_adts,
             extern_crate_map,
             module_children: self.module_children,
@@ -2448,7 +2456,11 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
         self.pat_span_map.insert(node, span);
     }
 
-    fn is_accessible_from(&self, vis: Visibility<impl Into<ModId>>, module: Module<'ra>) -> bool {
+    fn is_accessible_from(
+        &self,
+        vis: Visibility<impl Into<VisibilityDefId>>,
+        module: Module<'ra>,
+    ) -> bool {
         vis.is_accessible_from(module.nearest_parent_mod(), self.tcx)
     }
 
