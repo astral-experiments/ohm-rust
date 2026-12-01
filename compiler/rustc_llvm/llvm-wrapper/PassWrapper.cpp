@@ -21,6 +21,7 @@
 #endif
 #include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/CodeGen/CommandFlags.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
 #if __has_include("llvm/IR/ClosedOptimizerContext.h")
@@ -707,6 +708,27 @@ static InlineAdvisor *createTestInlineAdvisor(Module &M,
   return new DefaultInlineAdvisor(M, FAM, Params, Context);
 }
 
+static bool hasHostHelperFlag(const Module &M, StringRef Name) {
+  auto *Flag = mdconst::dyn_extract_or_null<ConstantInt>(M.getModuleFlag(Name));
+  return Flag && Flag->getType()->isIntegerTy(32) && Flag->isOne();
+}
+
+// An import of just a trait implementation, such as Display for TokenStream,
+// can come from formatting or diagnostics. Look for direct API use instead.
+static bool importsMacroAPI(const Module &M) {
+  return llvm::any_of(M, [](const Function &F) {
+    StringRef Name = F.getName();
+    if (!F.isDeclaration() || F.use_empty() || !Name.starts_with("_R") ||
+        !Name.contains("proc_macro"))
+      return false;
+
+    std::string Demangled = llvm::demangle(Name);
+    StringRef Path(Demangled);
+    Path.consume_front("<");
+    return Path.starts_with("proc_macro::") && !Path.contains(" as ");
+  });
+}
+
 extern "C" LLVMRustResult LLVMRustOptimize(
     LLVMModuleRef ModuleRef, LLVMTargetMachineRef TMRef,
     LLVMRustPassBuilderOptLevel OptLevelRust, LLVMRustOptStage OptStage,
@@ -786,6 +808,34 @@ extern "C" LLVMRustResult LLVMRustOptimize(
         "", "", "", "", FS, PGOOptions::NoAction, PGOOptions::NoCSAction,
 #endif
         PGOOptions::ColdFuncOpt::Default, DebugInfoForProfiling);
+  }
+
+  // Both host optimizations preserve level-0 MIR, assertions and overflow checks.
+  bool CanOptimizeHelper =
+      OptLevel == OptimizationLevel::O0 &&
+      OptStage == LLVMRustOptStage::PreLinkNoLTO && !ThinLTOBufferRef &&
+      !IsLinkerPluginLTO && !NoPrepopulatePasses && !PGOOpt &&
+      !InstrumentCoverage && !EnzymePtr && !PostEnzymePassesLen &&
+      !LLVMPluginsLen && !ExtraPassesLen &&
+      TM->getTargetTriple().getArch() == Triple::x86_64 &&
+      TM->getTargetTriple().isOSLinux() &&
+      TM->getOptLevel() == CodeGenOptLevel::None &&
+      !TheModule->getNamedMetadata("llvm.dbg.cu");
+  bool BuildHelper = CanOptimizeHelper &&
+                     hasHostHelperFlag(*TheModule, "ohm.build-script-helper");
+  if (CanOptimizeHelper && !BuildHelper &&
+      hasHostHelperFlag(*TheModule, "ohm.proc-macro-helper") &&
+      importsMacroAPI(*TheModule)) {
+    // The CGU owns this target machine through object emission. Optimize
+    // both the IR and register allocation for repeated macro expansions.
+    OptLevel = OptimizationLevel::O1;
+    // Request smaller functions without overriding the module's inlining
+    // threshold. That keeps Ohm's early pass for small Rust wrappers active.
+    for (Function &F : *TheModule)
+      if (!F.isDeclaration() && !F.hasFnAttribute(Attribute::OptimizeNone))
+        F.addFnAttr(Attribute::OptimizeForSize);
+    TM->setOptLevel(CodeGenOptLevel::Less);
+    TM->setFastISel(true);
   }
 
   auto PB = PassBuilder(TM, PTO, PGOOpt, &PIC);
@@ -1074,9 +1124,13 @@ extern "C" LLVMRustResult LLVMRustOptimize(
         C(MPM, OptLevel, ThinOrFullLTOPhase::None);
     }
 
-    if (ExtraPassesLen) {
-      if (auto Err = PB.parsePassPipeline(
-              MPM, StringRef(ExtraPasses, ExtraPassesLen))) {
+    // Build scripts run less often. Inline and simplify their helpers while
+    // keeping the fast level-0 machine code generator.
+    StringRef Passes = BuildHelper
+                           ? "cgscc(inline),function(sroa,instsimplify,simplifycfg)"
+                           : StringRef(ExtraPasses, ExtraPassesLen);
+    if (!Passes.empty()) {
+      if (auto Err = PB.parsePassPipeline(MPM, Passes)) {
         std::string ErrMsg = toString(std::move(Err));
         LLVMRustSetLastError(ErrMsg.c_str());
         return LLVMRustResult::Failure;
