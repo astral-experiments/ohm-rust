@@ -68,7 +68,7 @@ jobs:
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
           --set rust.lto=off --warnings deny check compiler
 
-      - name: Run component PGO bootstrap and training tests
+      - name: Run bootstrap and component PGO tests
         shell: bash
         run: |
           stage0_cargo="$(
@@ -92,6 +92,7 @@ jobs:
           export CARGO_TARGET_DIR="$PWD/build/component-pgo-tests"
 
           "$stage0_cargo" test --locked --manifest-path src/bootstrap/Cargo.toml pgo_
+          "$stage0_cargo" test --locked --manifest-path src/bootstrap/Cargo.toml copy_link_tests
           "$stage0_cargo" test --locked -p opt-dist
 
       - name: Run trait-solver regressions
@@ -138,6 +139,12 @@ jobs:
           --compiletest-rustc-args=-Zthreads=8
           --compiletest-rustc-args=-Zincremental-verify-ich
           tests/incremental/hygiene tests/incremental/derive_macro_expansion
+
+      - name: Run incremental directory copy tests
+        run: >-
+          python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
+          --set rust.lto=off test --stage 1 compiler/rustc_fs_util
+          tests/run-make/incremental-directory-copy tests/run-make/incremental-session-fail
 
       - name: Run reduced-dependency-rebuild and monomorphization incremental tests
         if: hashFiles('tests/incremental/rdr/**/*.rs') != ''
