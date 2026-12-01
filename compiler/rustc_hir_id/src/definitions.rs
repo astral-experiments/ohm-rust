@@ -8,6 +8,7 @@ use std::fmt::{self, Write};
 use std::hash::Hash;
 
 use rustc_data_structures::fx::FxHashMap;
+use rustc_data_structures::owned_slice::{OwnedSlice, slice_owned};
 use rustc_data_structures::stable_hash::StableHasher;
 use rustc_hashes::Hash64;
 use rustc_index::IndexVec;
@@ -21,11 +22,38 @@ use tracing::{debug, instrument};
 
 use crate::def_path_hash_map::DefPathHashMap;
 
+/// Select the sequence of disambiguators used when allocating a definition.
+/// Only the resulting ordinary def-path data and integer are persisted.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum DefPathSlot {
+    Ordinary(DefPathData),
+    WrittenImpl(u32),
+}
+
+impl From<DefPathData> for DefPathSlot {
+    fn from(data: DefPathData) -> Self {
+        Self::Ordinary(data)
+    }
+}
+
+impl DefPathSlot {
+    /// Give impls with the same self type and trait syntax a common starting
+    /// slot, independent of intervening impls and changes to their methods.
+    pub fn written_impl(self_ty: &str, trait_path: Option<&str>) -> Self {
+        let mut hasher = StableHasher::new();
+        self_ty.hash(&mut hasher);
+        trait_path.hash(&mut hasher);
+        let hash: Hash64 = hasher.finish();
+        // Start away from the dense disambiguators of macro-generated impls.
+        Self::WrittenImpl(hash.as_u64() as u32 | (1 << 31))
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PerParentDisambiguatorState {
     #[cfg(debug_assertions)]
     parent: Option<LocalDefId>,
-    next: FxHashMap<DefPathData, u32>,
+    next: FxHashMap<DefPathSlot, u32>,
 }
 
 impl PerParentDisambiguatorState {
@@ -54,15 +82,92 @@ pub struct Definitions {
     stable_crate_id: StableCrateId,
     def_id_to_key: IndexVec<LocalDefId, DefKey>,
     // We do only store the local hash, as all the definitions are from the current crate.
-    def_path_hashes: IndexVec<LocalDefId, Hash64>,
+    def_path_hashes: LocalPathHashes,
     def_path_hash_to_index: DefPathHashMap,
 }
 
 #[derive(Debug)]
 struct IncrementalPaths {
     crate_id: StableCrateId,
-    hashes: IndexVec<LocalDefId, Hash64>,
+    hashes: LocalPathHashes,
     indices: DefPathHashMap,
+}
+
+/// An immutable, full-width column of little-endian path hashes, indexed by
+/// the definition index in one crate. Both resolution and crate metadata yield
+/// this representation without copying the hashes.
+#[derive(Clone)]
+pub struct DefPathHashColumn {
+    crate_id: StableCrateId,
+    bytes: OwnedSlice,
+}
+
+impl DefPathHashColumn {
+    pub fn from_le_bytes(crate_id: StableCrateId, bytes: OwnedSlice) -> Self {
+        assert!(bytes.len().is_multiple_of(8));
+        Self { crate_id, bytes }
+    }
+
+    #[inline]
+    fn hashes(&self) -> &[[u8; 8]] {
+        self.bytes.as_chunks().0
+    }
+
+    #[inline]
+    pub fn get(&self, index: DefIndex) -> Option<DefPathHash> {
+        let bytes = self.hashes().get(index.as_usize())?;
+        Some(DefPathHash::new(self.crate_id, Hash64::new(u64::from_le_bytes(*bytes))))
+    }
+}
+
+impl fmt::Debug for DefPathHashColumn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.hashes().iter().map(|b| u64::from_le_bytes(*b))).finish()
+    }
+}
+
+/// Resolution appends hashes to `pending`. On publication we transfer the
+/// buffer to `resolved`, so later definitions start a new tail at the next
+/// local index. Both views share the original allocation.
+#[derive(Debug, Default)]
+struct LocalPathHashes {
+    resolved: Option<DefPathHashColumn>,
+    pending: Vec<[u8; 8]>,
+}
+
+impl LocalPathHashes {
+    fn publish(&mut self, crate_id: StableCrateId) -> DefPathHashColumn {
+        self.resolved
+            .get_or_insert_with(|| {
+                let hashes = std::mem::take(&mut self.pending);
+                DefPathHashColumn::from_le_bytes(
+                    crate_id,
+                    slice_owned(hashes, |v| v.as_flattened()),
+                )
+            })
+            .clone()
+    }
+
+    #[inline]
+    fn prefix(&self) -> &[[u8; 8]] {
+        self.resolved.as_ref().map_or(&[], |column| column.hashes())
+    }
+
+    #[inline]
+    fn get(&self, id: LocalDefId) -> Hash64 {
+        let i = id.local_def_index.as_usize();
+        let prefix = self.prefix();
+        let bytes = prefix.get(i).unwrap_or_else(|| &self.pending[i - prefix.len()]);
+        Hash64::new(u64::from_le_bytes(*bytes))
+    }
+
+    fn push(&mut self, hash: Hash64) {
+        self.pending.push(hash.as_u64().to_le_bytes());
+    }
+
+    fn len(&self) -> usize {
+        self.prefix().len() + self.pending.len()
+    }
 }
 
 /// A unique identifier that we can use to lookup a definition
@@ -134,7 +239,9 @@ impl DisambiguatedDefPathData {
                 }
             }
             DefPathDataName::Anon { namespace } => {
-                if let DefPathData::AnonAssocTy(method) = self.data {
+                if let DefPathData::NamedUse(name) = self.data {
+                    Symbol::intern(&format!("{{use {name}#{}}}", self.disambiguator))
+                } else if let DefPathData::AnonAssocTy(method) = self.data {
                     Symbol::intern(&format!("{}::{{{}#{}}}", method, namespace, self.disambiguator))
                 } else {
                     Symbol::intern(&format!("{{{}#{}}}", namespace, self.disambiguator))
@@ -223,7 +330,7 @@ pub enum DefPathData {
     Impl,
     /// An `extern` block.
     ForeignMod,
-    /// A `use` item.
+    /// A `use` item without a path prefix.
     Use,
     /// A global asm item.
     GlobalAsm,
@@ -256,6 +363,8 @@ pub enum DefPathData {
     SyntheticCoroutineBody,
     /// Additional static data referred to by a static.
     NestedStatic,
+    /// A `use` item, identified by the last segment of its path prefix.
+    NamedUse(Symbol),
 }
 
 impl Definitions {
@@ -269,7 +378,7 @@ impl Definitions {
     #[instrument(level = "trace", skip(self, id), fields(def_index=?id.local_def_index), ret)]
     #[inline(always)]
     pub fn def_path_hash(&self, id: LocalDefId) -> DefPathHash {
-        DefPathHash::new(self.stable_crate_id, self.def_path_hashes[id])
+        DefPathHash::new(self.stable_crate_id, self.def_path_hashes.get(id))
     }
 
     /// Returns the path from the crate root to `index`. The root
@@ -289,6 +398,18 @@ impl Definitions {
         Self::with_incremental_identity(stable_crate_id, stable_crate_id)
     }
 
+    /// Share the canonical and incremental hash columns for the definitions
+    /// already assigned indices. If the crate identities match, the two
+    /// handles refer to the same column.
+    pub fn publish_path_hashes(&mut self) -> (DefPathHashColumn, DefPathHashColumn) {
+        let local = self.def_path_hashes.publish(self.stable_crate_id);
+        let incremental = self
+            .incremental_paths
+            .as_mut()
+            .map_or_else(|| local.clone(), |p| p.hashes.publish(p.crate_id));
+        (local, incremental)
+    }
+
     pub fn has_incremental_paths(&self) -> bool {
         self.incremental_paths.is_some()
     }
@@ -296,7 +417,7 @@ impl Definitions {
     #[inline]
     pub fn incremental_def_path_hash(&self, id: LocalDefId) -> DefPathHash {
         match &self.incremental_paths {
-            Some(paths) => DefPathHash::new(paths.crate_id, paths.hashes[id]),
+            Some(paths) => DefPathHash::new(paths.crate_id, paths.hashes.get(id)),
             None => self.def_path_hash(id),
         }
     }
@@ -336,7 +457,7 @@ impl Definitions {
             incremental_paths: (stable_crate_id != incremental_crate_id).then(|| {
                 Box::new(IncrementalPaths {
                     crate_id: incremental_crate_id,
-                    hashes: IndexVec::new(),
+                    hashes: LocalPathHashes::default(),
                     indices: Default::default(),
                 })
             }),
@@ -364,7 +485,7 @@ impl Definitions {
         if let Some(paths) = &mut self.incremental_paths {
             let hash = match key.parent {
                 Some(local_def_index) => {
-                    let parent = paths.hashes[LocalDefId { local_def_index }];
+                    let parent = paths.hashes.get(LocalDefId { local_def_index });
                     key.compute_stable_hash(DefPathHash::new(paths.crate_id, parent)).local_hash()
                 }
                 None => Hash64::new(paths.crate_id.as_u64()),
@@ -419,9 +540,14 @@ impl Definitions {
     pub fn create_def(
         &mut self,
         parent: LocalDefId,
-        data: DefPathData,
+        slot: impl Into<DefPathSlot>,
         disambiguator: &mut PerParentDisambiguatorState,
     ) -> LocalDefId {
+        let slot = slot.into();
+        let (data, first) = match slot {
+            DefPathSlot::Ordinary(data) => (data, 0),
+            DefPathSlot::WrittenImpl(seed) => (DefPathData::Impl, seed),
+        };
         // We can't use `Debug` implementation for `LocalDefId` here, since it tries to acquire a
         // reference to `Definitions` and we're already holding a mutable reference.
         debug!(
@@ -432,32 +558,33 @@ impl Definitions {
         // The root node must be created in `new()`.
         assert!(data != DefPathData::CrateRoot);
 
-        // Find the next free disambiguator for this key.
-        let disambiguator = {
-            #[cfg(debug_assertions)]
-            debug_assert_eq!(
-                parent,
-                disambiguator.parent.expect("must be set"),
-                "provided parent and parent in disambiguator must be the same"
-            );
-
-            let next_disamb = disambiguator.next.entry(data).or_insert(0);
-            let disambiguator = *next_disamb;
-            *next_disamb = next_disamb.checked_add(1).expect("disambiguator overflow");
-            disambiguator
-        };
-        let key = DefKey {
-            parent: Some(parent.local_def_index),
-            disambiguated_data: DisambiguatedDefPathData { data, disambiguator },
-        };
-
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(parent, disambiguator.parent.expect("must be set"));
+        let next = disambiguator.next.entry(slot).or_insert(first);
         let parent_hash = self.def_path_hash(parent);
-        let def_path_hash = key.compute_stable_hash(parent_hash);
-
-        debug!("create_def: after disambiguation, key = {:?}", key);
-
-        // Create the definition.
-        self.allocate(key, def_path_hash)
+        loop {
+            let disambiguator = *next;
+            *next = match slot {
+                DefPathSlot::Ordinary(_) => next.checked_add(1).expect("disambiguator overflow"),
+                DefPathSlot::WrittenImpl(_) => next.wrapping_add(1),
+            };
+            let key = DefKey {
+                parent: Some(parent.local_def_index),
+                disambiguated_data: DisambiguatedDefPathData { data, disambiguator },
+            };
+            let def_path_hash = key.compute_stable_hash(parent_hash);
+            // Distinct source headers can select overlapping slot sequences.
+            // Skip occupied keys while preserving the normal hash collision
+            // check in allocate for distinct keys with the same hash.
+            if data == DefPathData::Impl
+                && let Some(existing) = self.local_def_path_hash_to_def_id(def_path_hash)
+                && self.def_key(existing) == key
+            {
+                continue;
+            }
+            debug!("create_def: after disambiguation, key = {:?}", key);
+            return self.allocate(key, def_path_hash);
+        }
     }
 
     #[inline(always)]
@@ -510,6 +637,7 @@ impl DefPathData {
             | ForeignMod
             | CrateRoot
             | Use
+            | NamedUse(_)
             | GlobalAsm
             | Closure
             | Ctor
@@ -526,7 +654,7 @@ impl DefPathData {
         use self::DefPathData::*;
         match *self {
             TypeNs(name) | ValueNs(name) | MacroNs(name) | LifetimeNs(name) | AnonAssocTy(name)
-            | OpaqueLifetime(name) => Some(name),
+            | NamedUse(name) | OpaqueLifetime(name) => Some(name),
 
             Impl
             | ForeignMod
@@ -552,7 +680,7 @@ impl DefPathData {
             CrateRoot => DefPathDataName::Anon { namespace: kw::Crate },
             Impl => DefPathDataName::Anon { namespace: kw::Impl },
             ForeignMod => DefPathDataName::Anon { namespace: kw::Extern },
-            Use => DefPathDataName::Anon { namespace: kw::Use },
+            Use | NamedUse(_) => DefPathDataName::Anon { namespace: kw::Use },
             GlobalAsm => DefPathDataName::Anon { namespace: sym::global_asm },
             Closure => DefPathDataName::Anon { namespace: sym::closure },
             Ctor => DefPathDataName::Anon { namespace: sym::constructor },
