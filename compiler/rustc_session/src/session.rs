@@ -1380,10 +1380,12 @@ fn default_emitter(sopts: &config::Options, source_map: Arc<SourceMap>) -> Box<D
 // JUSTIFICATION: literally session construction
 #[allow(rustc::bad_opt_access)]
 pub fn build_early_session(
-    sopts: config::Options,
+    mut sopts: config::Options,
     target: Target,
     ice_file: Option<PathBuf>,
 ) -> EarlySession {
+    (sopts.ohm_worktree_input_paths, sopts.ohm_worktree_source_paths) =
+        sopts.ohm_worktree_path_options();
     // FIXME: This is not general enough to make the warning lint completely override
     // normal diagnostic warnings, since the warning lint can also be denied and changed
     // later via the source code.
