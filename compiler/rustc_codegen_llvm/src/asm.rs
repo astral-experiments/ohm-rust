@@ -6,14 +6,17 @@ use rustc_ast::{InlineAsmOptions, InlineAsmTemplatePiece};
 use rustc_codegen_ssa::mir::operand::OperandValue;
 use rustc_codegen_ssa::traits::*;
 use rustc_data_structures::fx::FxHashMap;
+use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::mir::interpret::{PointerArithmetic, Scalar as ConstScalar};
-use rustc_middle::ty::Instance;
+use rustc_middle::mir::{InlineAsmMacro, InlineAsmOperand, Operand, RelinkInputs, TerminatorKind};
 use rustc_middle::ty::layout::TyAndLayout;
+use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_session::Session;
 use rustc_session::config::Lto;
 use rustc_span::{Pos, Span, Symbol, bug, span_bug, sym};
+use rustc_structures::{CrateType, NativeLibKind};
 use rustc_target::asm::*;
-use rustc_target::spec::HasTargetSpec;
+use rustc_target::spec::{HasTargetSpec, TargetTuple};
 use smallvec::SmallVec;
 use tracing::debug;
 
@@ -1705,4 +1708,322 @@ fn llvm_fixup_output_type<'ll, 'tcx>(
         ) if s.primitive() == Primitive::Float(Float::F128) => cx.type_vector(cx.type_f64(), 2),
         _ => layout.llvm_type(cx),
     }
+}
+
+/// Cargo can reuse a native object when rustc knows all of its assembler inputs.
+pub(crate) fn relink_inputs(tcx: TyCtxt<'_>, (): ()) -> RelinkInputs {
+    let mut saw_asm = false;
+    let mut verify_native_link = false;
+    let untracked = rustc_codegen_ssa::base::has_untracked_relink_inputs(tcx, |kind| {
+        let TerminatorKind::InlineAsm { asm_macro, template, operands, options, .. } = kind else {
+            return false;
+        };
+        saw_asm = true;
+        *asm_macro != InlineAsmMacro::Asm
+            || options.intersects(InlineAsmOptions::RAW | InlineAsmOptions::ATT_SYNTAX)
+            || !file_free_inline_asm(
+                &tcx.sess.opts.target_triple,
+                template,
+                operands,
+                *options,
+                &mut verify_native_link,
+            )
+    });
+    if untracked {
+        return RelinkInputs::Rebuild;
+    }
+    if !saw_asm {
+        return RelinkInputs::Tracked;
+    }
+    // A later executable link reads the copy inside the rlib. Rebuilding that
+    // archive is what picks up a replaced or malformed native library.
+    if tcx.crate_types().iter().any(|ty| matches!(ty, CrateType::Rlib | CrateType::StaticLib))
+        && tcx
+            .native_libraries(LOCAL_CRATE)
+            .iter()
+            .any(|lib| matches!(lib.kind, NativeLibKind::Static { bundle: None | Some(true), .. }))
+    {
+        return RelinkInputs::Rebuild;
+    }
+    if verify_native_link { RelinkInputs::VerifyNativeLink } else { RelinkInputs::RecheckLink }
+}
+
+/// Recognize complete instruction lines. Unknown assembly anywhere in the crate still forces a
+/// rebuild: an assembler macro in one block could redefine an instruction used in another.
+fn file_free_inline_asm(
+    target: &TargetTuple,
+    template: &[InlineAsmTemplatePiece],
+    operands: &[InlineAsmOperand<'_>],
+    options: InlineAsmOptions,
+    verify_native_link: &mut bool,
+) -> bool {
+    let TargetTuple::TargetTuple(target) = target else { return false };
+    let gnu_aarch64 = target.as_str() == "aarch64-unknown-linux-gnu";
+    let arch = match target.as_str() {
+        "x86_64-unknown-linux-gnu" => InlineAsmArch::X86_64,
+        "x86_64-unknown-linux-musl" => {
+            *verify_native_link = true;
+            let (reg, open, close) = match operands {
+                [InlineAsmOperand::In { reg, value: Operand::Copy(_) | Operand::Move(_) }]
+                    if options == (InlineAsmOptions::NOMEM | InlineAsmOptions::NOSTACK) =>
+                {
+                    (reg, "/* ", " */")
+                }
+                [
+                    InlineAsmOperand::InOut {
+                        reg,
+                        late: false,
+                        in_value: Operand::Copy(input),
+                        out_place: Some(output),
+                    },
+                ] if input == output && options.is_empty() => (reg, "/*", "*/"),
+                _ => return false,
+            };
+            return matches!(
+                reg,
+                InlineAsmRegOrRegClass::RegClass(InlineAsmRegClass::X86(X86InlineAsmRegClass::reg))
+            ) && scalar_register_comment(template, open, close);
+        }
+        "aarch64-unknown-linux-gnu" => {
+            *verify_native_link = true;
+            // The kernel reads the syscall arguments at run time. With no template
+            // placeholders, the assembler sees only this instruction.
+            if matches!(template, [InlineAsmTemplatePiece::String(line)] if line == "svc 0") {
+                return true;
+            }
+            if let [
+                InlineAsmOperand::In {
+                    reg: InlineAsmRegOrRegClass::RegClass(class),
+                    value: Operand::Copy(_) | Operand::Move(_),
+                },
+            ] = operands
+                && *class == InlineAsmRegClass::AArch64(AArch64InlineAsmRegClass::reg)
+                && options == (InlineAsmOptions::NOMEM | InlineAsmOptions::NOSTACK)
+            {
+                return scalar_register_comment(template, "/* ", " */");
+            }
+            if options.is_empty()
+                && matches!(operands, [InlineAsmOperand::InOut {
+                    late: false, in_value: Operand::Copy(input), out_place: Some(output), ..
+                }] if input == output)
+                && aarch64_register_comment(template, operands)
+            {
+                return true;
+            }
+            if options != InlineAsmOptions::NOSTACK
+                && options != (InlineAsmOptions::NOSTACK | InlineAsmOptions::PRESERVES_FLAGS)
+            {
+                return false;
+            }
+            InlineAsmArch::AArch64
+        }
+        "aarch64-apple-darwin" => InlineAsmArch::AArch64,
+        _ => return false,
+    };
+
+    if target.as_str() == "aarch64-apple-darwin"
+        && let [InlineAsmOperand::InOut { reg: InlineAsmRegOrRegClass::RegClass(reg), .. }] =
+            operands
+        && *reg == InlineAsmRegClass::AArch64(AArch64InlineAsmRegClass::vreg)
+        && let [
+            InlineAsmTemplatePiece::String(open),
+            InlineAsmTemplatePiece::Placeholder { operand_idx: 0, modifier: Some('v'), .. },
+            InlineAsmTemplatePiece::String(close),
+        ] = template
+        && open == "/*"
+        && close == "*/"
+    {
+        return true;
+    }
+
+    if !operands.iter().all(|operand| match operand {
+        InlineAsmOperand::In { reg, .. }
+        | InlineAsmOperand::Out { reg, .. }
+        | InlineAsmOperand::InOut { reg, .. } => {
+            !gnu_aarch64
+                || reg.reg_class() == InlineAsmRegClass::AArch64(AArch64InlineAsmRegClass::reg)
+        }
+        _ => false,
+    }) {
+        return false;
+    }
+
+    // Mark a substituted register as a single token. LLVM prints only a register name for these
+    // classes and modifiers. Reject a literal marker so it cannot impersonate a register.
+    let mut text = String::new();
+    for piece in template {
+        match piece {
+            InlineAsmTemplatePiece::String(s) if !s.contains('@') => text.push_str(s),
+            InlineAsmTemplatePiece::Placeholder { operand_idx, modifier, .. } => {
+                let reg = match &operands[*operand_idx] {
+                    InlineAsmOperand::In { reg, .. }
+                    | InlineAsmOperand::Out { reg, .. }
+                    | InlineAsmOperand::InOut { reg, .. } => reg.reg_class(),
+                    _ => return false,
+                };
+                if !matches!(
+                    reg,
+                    InlineAsmRegClass::X86(
+                        X86InlineAsmRegClass::reg
+                            | X86InlineAsmRegClass::reg_abcd
+                            | X86InlineAsmRegClass::reg_byte
+                            | X86InlineAsmRegClass::xmm_reg
+                    ) | InlineAsmRegClass::AArch64(AArch64InlineAsmRegClass::reg)
+                ) || modifier.is_some_and(|m| {
+                    !reg.valid_modifiers(arch, false).contains(&m) || (gnu_aarch64 && m != 'w')
+                }) {
+                    return false;
+                }
+                text.push('@');
+            }
+            _ => return false,
+        }
+    }
+    if gnu_aarch64 {
+        return text.contains('@')
+            && text
+                .split('\n')
+                .all(|line| file_free_aarch64_atomic_line(line.trim_matches([' ', '\t'])));
+    }
+    text.split('\n')
+        .all(|line| file_free_asm_line(arch, line.trim_matches([' ', '\t']), verify_native_link))
+}
+
+/// Each placeholder is one integer register. The literal instructions use only those registers,
+/// fixed registers, barriers, and local numeric labels. These three complete feature directives
+/// only set bits in LLVM's AArch64 subtarget. Other directives can read assembler files.
+fn file_free_aarch64_atomic_line(line: &str) -> bool {
+    let (opcode, args) = line.split_once(' ').unwrap_or((line, ""));
+    matches!(
+        (opcode, args),
+        ("" | "2:" | "3:" | "4:", "")
+            | (".arch_extension", "lse" | "lse128" | "rcpc3")
+            | ("b", "4f")
+            | ("cbnz", "@, 2b")
+            | ("cbz", "@, 3f")
+            | ("cinc", "@, @, ne")
+            | ("csel", "@, @, @, ge" | "@, @, @, hs" | "@, @, @, lo" | "@, @, @, lt")
+            | ("cset", "@, ne")
+            | ("dmb", "ish" | "ishld")
+            | ("cmp" | "mvn" | "negs" | "ngc", "@, @")
+            | ("adc" | "adds" | "and" | "eor" | "orr" | "sbc" | "subs", "@, @, @")
+            | ("sbcs", "xzr, @, @")
+            | ("ldar", "@, [@]")
+            | ("ldaxp" | "ldxp", "xzr, @, [@]" | "@, @, [@]")
+            | (
+                "ldiapp" | "ldp" | "stilp" | "stp" | "swpp" | "swppa" | "swppal" | "swppl",
+                "@, @, [@]"
+            )
+            | ("stlxp" | "stxp", "@, @, @, [@]")
+            | ("casp" | "caspa" | "caspal" | "caspl", "x6, x7, x4, x5, [@]")
+    )
+}
+
+/// LLVM replaces the sole unmodified register placeholder with a register name.
+fn scalar_register_comment(template: &[InlineAsmTemplatePiece], open: &str, close: &str) -> bool {
+    matches!(template, [
+        InlineAsmTemplatePiece::String(prefix),
+        InlineAsmTemplatePiece::Placeholder { operand_idx: 0, modifier: None, .. },
+        InlineAsmTemplatePiece::String(suffix),
+    ] if prefix == open && suffix == close)
+}
+
+fn aarch64_register_comment(
+    template: &[InlineAsmTemplatePiece],
+    operands: &[InlineAsmOperand<'_>],
+) -> bool {
+    let [
+        InlineAsmOperand::InOut {
+            reg: InlineAsmRegOrRegClass::RegClass(InlineAsmRegClass::AArch64(reg)),
+            ..
+        },
+    ] = operands
+    else {
+        return false;
+    };
+    let [
+        InlineAsmTemplatePiece::String(open),
+        InlineAsmTemplatePiece::Placeholder { operand_idx: 0, modifier, .. },
+        InlineAsmTemplatePiece::String(close),
+    ] = template
+    else {
+        return false;
+    };
+    open == "/*"
+        && close == "*/"
+        && matches!(
+            (reg, modifier),
+            (AArch64InlineAsmRegClass::reg, None) | (AArch64InlineAsmRegClass::vreg, Some('v'))
+        )
+}
+
+fn file_free_asm_line(arch: InlineAsmArch, line: &str, verify_native_link: &mut bool) -> bool {
+    if line.is_empty() {
+        return true;
+    }
+    if let Some(comment) = line.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")) {
+        return comment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\t' | b'_' | b'@'));
+    }
+    let (opcode, args) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+    let register_operands = |count| {
+        args.split(',').map(|arg| arg.trim_matches([' ', '\t'])).eq(std::iter::repeat_n("@", count))
+    };
+    match (arch, opcode) {
+        (InlineAsmArch::X86_64, "#" | "div") => args == "@",
+        (_, "nop") | (InlineAsmArch::X86_64, "syscall" | "cpuid") => args.is_empty(),
+        (InlineAsmArch::X86_64, "sqrtsd" | "sqrtss") => register_operands(2),
+        (InlineAsmArch::X86_64, "vfmadd213sd" | "vfmadd213ss") => register_operands(3),
+        (InlineAsmArch::X86_64, "vfmaddsd" | "vfmaddss") => register_operands(4),
+        (InlineAsmArch::X86_64, _) => file_free_x86_instruction(opcode, args),
+        (InlineAsmArch::AArch64, "crc32b" | "crc32h" | "crc32w" | "crc32x") => register_operands(3),
+        (InlineAsmArch::AArch64, "mov") => {
+            let Some((dst, src)) = args.split_once(',') else { return false };
+            let regs = [dst, src].map(|arg| arg.trim_matches([' ', '\t']));
+            if regs == ["fp", "fp"] {
+                *verify_native_link = true;
+                return true;
+            }
+            regs.into_iter().all(|arg| arg == "@" || AArch64InlineAsmReg::parse(arg).is_ok())
+        }
+        _ => false,
+    }
+}
+
+/// Recognize the Intel-syntax instructions used in register and memory atomic operations.
+fn file_free_x86_instruction(opcode: &str, args: &str) -> bool {
+    match opcode {
+        "lock" => {
+            let Some((op, arg)) = args.split_once([' ', '\t']) else { return false };
+            matches!(op, "cmpxchg16b" | "not" | "neg") && file_free_x86_operand(arg)
+        }
+        "neg" | "not" | "sete" | "setne" => file_free_x86_operand(args),
+        "add" | "adc" | "and" | "cmovae" | "cmovb" | "cmovge" | "cmovl" | "cmp" | "mov" | "or"
+        | "sbb" | "sub" | "vmovdqa" | "xchg" | "xor" => args
+            .split_once(',')
+            .is_some_and(|(dst, src)| file_free_x86_operand(dst) && file_free_x86_operand(src)),
+        "jne" => args.strip_suffix(['b', 'f']).is_some_and(asm_decimal),
+        label => args.is_empty() && label.strip_suffix(':').is_some_and(asm_decimal),
+    }
+}
+
+fn asm_decimal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Accept literal registers, immediates, and an address consisting of a register and optional displacement.
+fn file_free_x86_operand(arg: &str) -> bool {
+    let reg = |s: &str| s == "@" || X86InlineAsmReg::parse(s).is_ok();
+    let arg = arg.trim_matches([' ', '\t']);
+    if reg(arg) || asm_decimal(arg) {
+        return true;
+    }
+    let Some((size, address)) = arg.split_once(" ptr [") else { return false };
+    let Some(address) = address.strip_suffix(']') else { return false };
+    matches!(size, "byte" | "word" | "dword" | "qword" | "xmmword")
+        && match address.split_once(" + ") {
+            Some((base, offset)) => reg(base) && asm_decimal(offset),
+            None => reg(address),
+        }
 }

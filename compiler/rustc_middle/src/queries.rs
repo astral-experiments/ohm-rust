@@ -2638,9 +2638,19 @@ rustc_queries! {
         desc { "collect_and_partition_mono_items" }
     }
 
+    query ohm_relink_inputs(_: ()) -> mir::RelinkInputs {
+        eval_always
+        desc { "classifying the assembler and native linker inputs of generated code" }
+    }
+
     query ohm_untracked_relink_inputs(_: ()) -> bool {
         eval_always
         desc { "checking whether saved codegen may have untracked assembler inputs" }
+    }
+
+    query ohm_can_reuse_asm_free_cgu(name: Symbol) -> bool {
+        eval_always
+        desc { "checking whether codegen unit `{name}` assembles independently of the other units" }
     }
 
     query is_codegened_item(def_id: DefId) -> bool {
