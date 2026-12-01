@@ -263,6 +263,7 @@ jobs:
             tests/run-make/stable-cgu-merging
             tests/run-make/test-harness-exact-filter
             tests/run-make/parallel-query-depth-limits
+            tests/run-make/incremental-attribute-proc-macro-cache
             tests/run-make/incremental-retained-cache-snapshot
             tests/run-make/ohm-retained-mono-values
             tests/run-make/incremental-lint-visibilities
