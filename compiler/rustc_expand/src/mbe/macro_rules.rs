@@ -151,7 +151,12 @@ impl<'a, 'b> ParserAnyMacro<'a, 'b> {
 
 pub(crate) enum MacroRule {
     /// A function-style rule, for use with `m!()`
-    Func { lhs: Vec<MatcherLoc>, lhs_span: Span, rhs: mbe::TokenTree },
+    Func {
+        lhs: Vec<MatcherLoc>,
+        lhs_span: Span,
+        required: Option<RequiredToken>,
+        rhs: mbe::TokenTree,
+    },
     /// An attr rule, for use with `#[m]`
     Attr {
         unsafe_rule: bool,
@@ -163,6 +168,69 @@ pub(crate) enum MacroRule {
     },
     /// A derive rule, for use with `#[m]`
     Derive { body: Vec<MatcherLoc>, body_span: Span, rhs: mbe::TokenTree },
+}
+
+/// A literal at a fixed offset in the input token trees. Checking it first avoids
+/// repeatedly capturing the same prefix in arms that differ only in a later token.
+pub(crate) struct RequiredToken {
+    index: usize,
+    token: Token,
+}
+
+impl RequiredToken {
+    fn new(pattern: &[mbe::TokenTree]) -> Option<Self> {
+        // Crossing a fragment parser or a branching repetition could hide a syntax
+        // error or local ambiguity, even in an arm that cannot ultimately match.
+        // A trailing `$($t:tt)*` inside a group is unambiguous: a tt cannot start
+        // with the closing delimiter.
+        fn fixed_tree(tree: &mbe::TokenTree) -> bool {
+            match tree {
+                mbe::TokenTree::Token(token) => !matches!(token.kind, DocComment(..)),
+                mbe::TokenTree::MetaVarDecl { kind: NonterminalKind::TT, .. } => true,
+                mbe::TokenTree::Delimited(_, _, group) => {
+                    let mut inner = group.tts.as_slice();
+                    if let [prefix @ .., mbe::TokenTree::Sequence(_, seq)] = inner
+                        && seq.separator.is_none()
+                        && matches!(
+                            seq.tts.as_slice(),
+                            [mbe::TokenTree::MetaVarDecl { kind: NonterminalKind::TT, .. }]
+                        )
+                    {
+                        inner = prefix;
+                    }
+                    inner.iter().all(fixed_tree)
+                }
+                _ => false,
+            }
+        }
+
+        pattern
+            .iter()
+            .take_while(|tt| fixed_tree(tt))
+            .enumerate()
+            .filter_map(|(index, tt)| {
+                if let mbe::TokenTree::Token(token) = tt {
+                    Some(Self { index, token: *token })
+                } else {
+                    None
+                }
+            })
+            .last()
+    }
+
+    fn rejects(&self, arg: &TokenStream) -> bool {
+        if let Some(tokenstream::TokenTree::Token(token, _)) = arg.get(self.index)
+            && mbe::macro_parser::token_name_eq(&self.token, token)
+        {
+            return false;
+        }
+        // The parser desugars doc comments and may flatten invisible groups. In
+        // those cases a raw token tree offset may no longer name the same token.
+        arg.iter().take(self.index + 1).all(|tt| match tt {
+            tokenstream::TokenTree::Token(token, _) => !matches!(token.kind, DocComment(..)),
+            tokenstream::TokenTree::Delimited(_, _, delim, _) => !delim.skip(),
+        })
+    }
 }
 
 /// A selection of a matcher in a [`MacroRule`].
@@ -192,6 +260,7 @@ impl WhichMatcher {
 }
 
 pub struct MacroRulesMacroExpander {
+    pub(crate) matches_template: Option<Box<MatchesTemplate>>,
     node_id: NodeId,
     name: Ident,
     span: Span,
@@ -200,6 +269,174 @@ pub struct MacroRulesMacroExpander {
     kinds: MacroKinds,
     rules: Vec<MacroRule>,
     macro_rules: bool,
+}
+
+/// Definition-site locations for the standard boolean match. Check the
+/// rule as well as the diagnostic item: a different sysroot can change
+/// the matcher, the expansion or both.
+pub(crate) struct MatchesTemplate {
+    attr: Span,
+    allow: Span,
+    open: Span,
+    lint: Span,
+    close: Span,
+    lint_name: Symbol,
+    scrutinee: Span,
+    condition: Span,
+    expr: Span,
+    pat: Span,
+    guard: Span,
+    yes: Span,
+    wild: Span,
+    no: Span,
+}
+
+impl MatchesTemplate {
+    fn parse(sess: &Session, def: &ast::MacroDef) -> Option<Self> {
+        let mut parser = Parser::new(&sess.psess, def.body.tokens.clone(), None);
+        let mut take = |expected: &str| {
+            let first = parser.token.span;
+            for piece in expected.split_ascii_whitespace() {
+                if !parser.token.span.ctxt().is_root()
+                    || pprust::token_to_string(&parser.token) != piece
+                {
+                    return None;
+                }
+                parser.bump();
+            }
+            Some(first.to(parser.prev_token.span))
+        };
+        take("( $ expression : expr , $ pattern : pat $ ( if $ guard : expr ) ? $ ( , ) ? ) => {")?;
+        let start = take("# [")?;
+        let allow = take("allow")?;
+        let open = take("(")?;
+        let lint = take("non_exhaustive_omitted_patterns")?;
+        let lint_name = Symbol::intern(
+            &rustc_lint_defs::builtin::NON_EXHAUSTIVE_OMITTED_PATTERNS.name.to_ascii_lowercase(),
+        );
+        let close = take(")")?;
+        let attr = start.to(take("]")?);
+        let expr = take("match")?;
+        let scrutinee = take("$ expression")?;
+        take("{")?;
+        let pat = take("$ pattern")?;
+        take("$ (")?;
+        let kw_if = take("if")?;
+        let condition = take("$ guard")?;
+        let guard = kw_if.to(condition);
+        take(") ? =>")?;
+        let yes = take("true")?;
+        take(",")?;
+        let wild = take("_")?;
+        take("=>")?;
+        let no = take("false")?;
+        let expr = expr.to(take("}")?);
+        take("} ;")?;
+        (parser.token == token::Eof).then_some(Self {
+            attr,
+            allow,
+            open,
+            lint,
+            close,
+            lint_name,
+            scrutinee,
+            condition,
+            expr,
+            pat,
+            guard,
+            yes,
+            wild,
+            no,
+        })
+    }
+
+    /// Expand the core expression directly. Keep the declarative matcher for
+    /// other fragment kinds, tracing, and diagnostics on malformed calls.
+    pub(crate) fn expand(&self, cx: &ExtCtxt<'_>, input: TokenStream) -> Option<Box<ast::Expr>> {
+        use rustc_parse::parser::ParseNtResult;
+
+        let mut parser = cx.new_parser_from_tts(input).recovery(Recovery::Forbidden);
+        let expr_kind = NonterminalKind::Expr(token::NtExprKind::Expr);
+        if !Parser::nonterminal_may_begin_with(expr_kind, &parser.token) {
+            return None;
+        }
+        let ParseNtResult::Expr(expr, _) =
+            parser.parse_nonterminal(expr_kind).map_err(|e| e.cancel()).ok()?
+        else {
+            return None;
+        };
+        if !parser.eat(exp!(Comma))
+            || !Parser::nonterminal_may_begin_with(NonterminalKind::Pat(PatWithOr), &parser.token)
+        {
+            return None;
+        }
+        let ParseNtResult::Pat(pat, _) = parser
+            .parse_nonterminal(NonterminalKind::Pat(PatWithOr))
+            .map_err(|e| e.cancel())
+            .ok()?
+        else {
+            return None;
+        };
+        let pat = *pat.node;
+        let guard = if parser.eat_keyword(exp!(If)) {
+            if !Parser::nonterminal_may_begin_with(expr_kind, &parser.token) {
+                return None;
+            }
+            let ParseNtResult::Expr(cond, _) =
+                parser.parse_nonterminal(expr_kind).map_err(|e| e.cancel()).ok()?
+            else {
+                return None;
+            };
+            Some(Box::new(ast::Guard {
+                span_with_leading_if: cx.with_mixed_site_ctxt(self.guard),
+                cond: *cond,
+            }))
+        } else {
+            None
+        };
+        let _ = parser.eat(exp!(Comma));
+        if parser.token != token::Eof || cx.dcx().has_errors().is_some() {
+            return None;
+        }
+        let sp = cx.with_mixed_site_ctxt(self.expr);
+        let marked = |s: Span| s.with_ctxt(sp.ctxt());
+        rustc_span::with_metavar_spans(|map| {
+            map.insert(expr.span, marked(self.scrutinee));
+            map.insert(pat.span, marked(self.pat));
+            if let Some(g) = &guard {
+                map.insert(g.cond.span, marked(self.condition));
+            }
+        });
+        let mut arm =
+            cx.arm(marked(self.pat.to(self.yes)), pat, cx.expr_bool(marked(self.yes), true));
+        arm.guard = guard;
+        let other = cx.arm(
+            marked(self.wild.to(self.no)),
+            cx.pat_wild(marked(self.wild)),
+            cx.expr_bool(marked(self.no), false),
+        );
+        tracing::info!(target: "matches_syntax", "used matches template");
+        let mut expr = cx.expr_match(sp, expr, thin_vec::thin_vec![arm, other]);
+        let args = ast::AttrArgs::Delimited(ast::DelimArgs {
+            dspan: DelimSpan { open: marked(self.open), close: marked(self.close) },
+            delim: Delimiter::Parenthesis,
+            tokens: TokenStream::new(vec![tokenstream::TokenTree::Token(
+                Token::from_ast_ident(Ident::new(self.lint_name, marked(self.lint))),
+                tokenstream::Spacing::Alone,
+            )]),
+        });
+        let attr = cx.attr_nested(
+            ast::AttrItem {
+                unsafety: Safety::Default,
+                path: ast::Path::from_ident(Ident::new(sym::allow, marked(self.allow))),
+                args,
+                span: marked(self.allow.to(self.close)),
+            },
+            marked(self.attr),
+        );
+        expr.attrs.push(attr);
+        Some(expr)
+    }
 }
 
 impl MacroRulesMacroExpander {
@@ -367,6 +604,9 @@ fn trace_macros_note(cx_expansions: &mut FxIndexMap<Span, Vec<String>>, sp: Span
 }
 
 pub(super) trait Tracker<'matcher> {
+    /// Whether even unsuccessful arms must be visited for diagnostics.
+    const TRACK_FAILURES: bool = true;
+
     /// Provide context on the arm that's about to be matched.
     fn prepare(&mut self, which_matcher: WhichMatcher, matcher: &'matcher [MatcherLoc]);
 
@@ -410,6 +650,8 @@ pub(super) trait Tracker<'matcher> {
 pub(super) struct NoopTracker;
 
 impl<'matcher> Tracker<'matcher> for NoopTracker {
+    const TRACK_FAILURES: bool = false;
+
     fn prepare(&mut self, _which_matcher: WhichMatcher, _matcher: &'matcher [MatcherLoc]) {}
 
     fn before_match_loc(&mut self, _parser: &TtParser, _matcher: &'matcher MatcherLoc) {}
@@ -638,8 +880,12 @@ pub(super) fn try_match_macro<'matcher, T: Tracker<'matcher>>(
     // Try each arm's matchers.
     let mut tt_parser = TtParser::new();
     for (i, rule) in rules.iter().enumerate() {
-        let MacroRule::Func { lhs, .. } = rule else { continue };
+        let MacroRule::Func { lhs, required, .. } = rule else { continue };
         let _tracing_span = trace_span!("Matching arm", %i);
+
+        if !T::TRACK_FAILURES && required.as_ref().is_some_and(|token| token.rejects(arg)) {
+            continue;
+        }
 
         // Take a snapshot of the state of pre-expansion gating at this point.
         // This is used so that if a matcher is not `Success(..)`ful,
@@ -905,7 +1151,8 @@ pub fn compile_declarative_macro(
         } else if is_derive {
             rules.push(MacroRule::Derive { body: lhs, body_span: lhs_span, rhs });
         } else {
-            rules.push(MacroRule::Func { lhs, lhs_span, rhs });
+            let required = RequiredToken::new(&delimited.tts);
+            rules.push(MacroRule::Func { lhs, lhs_span, required, rhs });
         }
         if p.token == token::Eof {
             break;
@@ -937,7 +1184,21 @@ pub fn compile_declarative_macro(
     .flatten()
     .map(|directive| *directive);
 
+    let native_matches = !is_defined_in_current_crate(node_id)
+        && edition == Edition::Edition2024
+        && sess.opts.unstable_opts.deduplicate_diagnostics
+        && sess.opts.unstable_opts.unpretty.is_none()
+        && find_attr!(attrs, RustcDiagnosticItem(name) => *name)
+            .is_some_and(|name| name.as_str() == "matches_macro");
     let exp = MacroRulesMacroExpander {
+        matches_template: if native_matches
+            && macro_rules
+            && transparency == Transparency::SemiOpaque
+        {
+            MatchesTemplate::parse(sess, macro_def).map(Box::new)
+        } else {
+            None
+        },
         name: ident,
         kinds,
         span,
@@ -1115,6 +1376,19 @@ fn check_matcher(
     node_id: NodeId,
     matcher: &[mbe::TokenTree],
 ) -> Result<(), ErrorGuaranteed> {
+    // Matchers consisting entirely of literal tokens and unrestricted
+    // fragments need no follow sets, even inside delimiters or repetitions.
+    // The empty-repetition check runs independently in `check_lhs`.
+    fn unrestricted(tt: &mbe::TokenTree) -> bool {
+        match tt {
+            mbe::TokenTree::Delimited(.., d) => d.tts.iter().all(unrestricted),
+            mbe::TokenTree::Sequence(_, s) => s.tts.iter().all(unrestricted),
+            _ => token_can_be_followed_by_any(tt),
+        }
+    }
+    if matcher.iter().all(unrestricted) {
+        return Ok(());
+    }
     let first_sets = FirstSets::new(matcher);
     let empty_suffix = TokenSet::empty();
     check_matcher_core(sess, features, node_id, &first_sets, matcher, &empty_suffix)?;
