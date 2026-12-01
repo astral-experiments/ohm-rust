@@ -1775,6 +1775,11 @@ impl Display for SourceFileHash {
 }
 
 impl SourceFileHash {
+    /// Uses the BLAKE3 digest of bytes that the caller has already read and verified.
+    pub fn from_blake3(value: [u8; 32]) -> Self {
+        Self { kind: SourceFileHashAlgorithm::Blake3, value }
+    }
+
     pub fn new_in_memory(kind: SourceFileHashAlgorithm, src: impl AsRef<[u8]>) -> SourceFileHash {
         let mut hash = SourceFileHash { kind, value: Default::default() };
         let len = hash.hash_len();
@@ -2145,6 +2150,16 @@ impl fmt::Debug for SourceFile {
 pub struct StableSourceFileId(Hash128);
 
 impl StableSourceFileId {
+    /// Preserve the full file identity in an incremental dependency-node key.
+    pub fn as_u128(self) -> u128 {
+        self.0.as_u128()
+    }
+
+    /// Recover an identity previously stored by `as_u128`.
+    pub fn from_u128(value: u128) -> Self {
+        Self(Hash128::new(value))
+    }
+
     fn from_filename_in_current_crate(filename: &FileName) -> Self {
         Self::from_filename_and_stable_crate_id(filename, None)
     }
