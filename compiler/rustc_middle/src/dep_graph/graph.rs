@@ -1018,6 +1018,21 @@ impl DepGraph {
         self.data()?.try_mark_green(tcx, dep_node)
     }
 
+    pub fn previous_associated_value_item(
+        &self,
+        node: DepNode,
+        index: SerializedDepNodeIndex,
+    ) -> Option<DepNode> {
+        let previous = &self.data()?.previous;
+        if *previous.index_to_node(index) != node {
+            return None;
+        }
+        previous
+            .edge_targets_from(index)
+            .map(|input| *previous.index_to_node(input))
+            .find(|input| input.kind == DepKind::associated_item)
+    }
+
     pub fn previous_implementations_of_trait_inputs(
         &self,
         dep_node: DepNode,
@@ -1054,7 +1069,7 @@ impl DepGraph {
             return None;
         }
         let mut trait_input = None;
-        let mut adt_input = None;
+        let mut receiver_input = None;
         let mut direct_bucket_inputs = false;
         for input in previous.edge_targets_from(index).map(|i| *previous.index_to_node(i)) {
             match input.kind {
@@ -1063,11 +1078,14 @@ impl DepGraph {
                         return None;
                     }
                 }
-                DepKind::trait_impl_receiver_adt => {
-                    if adt_input.replace(input).is_some() {
+                DepKind::trait_impl_receiver_def => {
+                    if receiver_input.replace(input).is_some() {
                         return None;
                     }
                 }
+                // Reading the canonical trait ID adds a linkage dependency.
+                // The trait and receiver nodes still determine the bucket key.
+                DepKind::linkage_identity => {}
                 DepKind::crates
                 | DepKind::upstream_trait_impls_key_hash
                 | DepKind::implementations_of_trait
@@ -1080,7 +1098,7 @@ impl DepGraph {
         if trait_input.kind == DepKind::trait_impls_of && direct_bucket_inputs {
             return None;
         }
-        Some((trait_input, adt_input))
+        Some((trait_input, receiver_input))
     }
 
     /// Returns the old edges except those which the caller will read again after rewriting its suffix.

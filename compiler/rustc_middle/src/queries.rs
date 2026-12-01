@@ -1164,6 +1164,11 @@ rustc_queries! {
         feedable
     }
 
+    /// The first associated value in a trait or impl matching a name from the root syntax context.
+    query associated_value(key: (DefId, Symbol)) -> Option<&'tcx ty::AssocItem> {
+        desc { "looking up associated value `{}` of `{}`", key.1, tcx.def_path_str(key.0) }
+    }
+
     /// Collects the associated items defined on a trait or impl.
     query associated_items(key: DefId) -> &'tcx ty::AssocItems {
         arena_cache
@@ -1755,8 +1760,8 @@ rustc_queries! {
         desc { "finding impls of `{}` for `{:?}`", tcx.def_path_str(key.0), key.1 }
     }
 
-    query trait_impl_receiver_adt(adt_def_id: DefId) {
-        desc { "recording the receiver of an impl lookup for `{}`", tcx.def_path_str(adt_def_id) }
+    query trait_impl_receiver_def(receiver: DefId) {
+        desc { "recording the receiver of an impl lookup for `{}`", tcx.def_path_str(receiver) }
     }
 
     query trait_impls_by_const_arg(key: (DefId, DefId)) -> &'tcx ty::trait_def::ConstArgImpls<'tcx> {
@@ -2214,10 +2219,15 @@ rustc_queries! {
         separate_provide_extern
     }
 
-    /// Tracks the trait-impl directories consulted by a lookup across all upstream crates.
-    query upstream_trait_impls_key_hash(_: ()) -> Fingerprint {
+    /// Per-crate directory fingerprints in the current session's crate-number slots.
+    query upstream_trait_impls_inventory(_: ()) -> &'tcx IndexSlice<CrateNum, Fingerprint> {
         eval_always
         desc { "fingerprinting upstream trait-impl directories" }
+    }
+
+    /// Tracks every supplier of this trait, including suppliers that exclude a requested receiver.
+    query upstream_trait_impls_key_hash(trait_id: DefId) -> Fingerprint {
+        desc { "fingerprinting upstream impl suppliers for `{}`", tcx.def_path_str(trait_id) }
     }
 
     /// Given a crate and a trait, look up all impls of that trait in the crate.
