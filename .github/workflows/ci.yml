@@ -128,6 +128,9 @@ jobs:
         run: >-
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
           --set rust.lto=off test --stage 1 tests/ui/rmeta
+          tests/incremental/multiple-public-reexports
+          tests/ui/privacy/effective_visibilities_glob.rs
+          tests/ui/imports/ambiguous-import-visibility-globglob.rs
           tests/ui/privacy/pub-priv-dep/shared_direct_private.rs
 
       - name: Run LLVM prelink function-merging regressions
@@ -271,7 +274,7 @@ jobs:
         run: >-
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
           --set rust.lto=off test --stage 1 compiler/rustc_middle
-          --test-args 'aliases_preserve_allocation_identity check_index_reads_requested_nodes_with_sparse_indices_and_spilled_edges lazy_worker_cache recorder_ c_linker_generic_summary_keeps_retention_exceptions'
+          --test-args 'aliases_preserve_allocation_identity resolver_slots_ check_index_reads_requested_nodes_with_sparse_indices_and_spilled_edges lazy_worker_cache recorder_ c_linker_generic_summary_keeps_retention_exceptions'
 
       - name: Run library search tests
         run: >-

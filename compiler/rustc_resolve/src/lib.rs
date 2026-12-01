@@ -67,12 +67,13 @@ use rustc_metadata::creader::CStore;
 use rustc_middle::middle::privacy::EffectiveVisibilities;
 use rustc_middle::middle::resolve::{
     AmbigModChild, DelegationInfo, DelegationInherentFnKind, DocLinkResMap, MainDefinition,
-    ModChild, PartialRes, PerOwnerResolverData, Reexport, ResolverAstLowering, ResolverGlobalCtxt,
+    ModChild, PartialRes, PartialResolutions, PerOwnerResolverData, Reexport, ResolverAstLowering,
+    ResolverGlobalCtxt,
 };
 use rustc_middle::query::Providers;
 use rustc_middle::ty::{self, RegisteredTools, TyCtxt, TyCtxtFeed, Visibility};
 use rustc_span::def_id::{LocalModId, ModId};
-use rustc_span::hygiene::{ExpnId, LocalExpnId, MacroKind, SyntaxContext, Transparency};
+use rustc_span::hygiene::{ExpnId, LocalExpnId, MacroKind, SyntaxContext};
 use rustc_span::{DUMMY_SP, Ident, Span, Symbol, bug, kw, span_bug, sym};
 use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
@@ -1396,7 +1397,7 @@ pub struct Resolver<'ra, 'tcx> {
     pat_span_map: NodeMap<Span> = Default::default(),
 
     /// Resolutions for nodes that have a single resolution.
-    partial_res_map: NodeMap<PartialRes> = Default::default(),
+    partial_res_map: PartialResolutions,
     /// An import will be inserted into this map if it has been used.
     import_use_map: FxHashMap<Import<'ra>, Used> = default::fx_hash_map(),
 
@@ -1914,6 +1915,7 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             multi_segment_macro_resolutions: Default::default(),
             lint_buffer: LintBuffer::default(),
             owners,
+            partial_res_map: PartialResolutions::default(),
             current_owner: PerOwnerResolverData::new(DUMMY_NODE_ID, CRATE_DEF_ID),
             invocation_parents,
             trait_impls: Default::default(),
@@ -2114,6 +2116,7 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
     /// Entry point to crate resolution.
     pub fn resolve_crate(&mut self, krate: &Crate) {
         self.tcx.sess.time("resolve_crate", || {
+            self.partial_res_map.prepare(self.next_node_id);
             self.tcx.sess.time("finalize_imports", || self.finalize_imports());
             let exported_ambiguities = self.tcx.sess.time("compute_effective_visibilities", || {
                 EffectiveVisibilitiesVisitor::compute_effective_visibilities(self, krate)
@@ -2396,67 +2399,11 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
 
     fn resolve_crate_root(&self, ident: Ident) -> Module<'ra> {
         debug!("resolve_crate_root({:?})", ident);
-        let mut ctxt = ident.span.ctxt();
-        let mark = if ident.name == kw::DollarCrate {
-            // When resolving `$crate` from a `macro_rules!` invoked in a `macro`,
-            // we don't want to pretend that the `macro_rules!` definition is in the `macro`
-            // as described in `SyntaxContext::apply_mark`, so we ignore prepended opaque marks.
-            // FIXME: This is only a guess and it doesn't work correctly for `macro_rules!`
-            // definitions actually produced by `macro` and `macro` definitions produced by
-            // `macro_rules!`, but at least such configurations are not stable yet.
-            ctxt = ctxt.normalize_to_macro_rules();
-            debug!(
-                "resolve_crate_root: marks={:?}",
-                ctxt.marks().into_iter().map(|(i, t)| (i.expn_data(), t)).collect::<Vec<_>>()
-            );
-            let mut iter = ctxt.marks().into_iter().rev().peekable();
-            let mut result = None;
-            // Find the last opaque mark from the end if it exists.
-            while let Some(&(mark, transparency)) = iter.peek() {
-                if transparency == Transparency::Opaque {
-                    result = Some(mark);
-                    iter.next();
-                } else {
-                    break;
-                }
-            }
-            debug!(
-                "resolve_crate_root: found opaque mark {:?} {:?}",
-                result,
-                result.map(|r| r.expn_data())
-            );
-            // Then find the last semi-opaque mark from the end if it exists.
-            for (mark, transparency) in iter {
-                if transparency == Transparency::SemiOpaque {
-                    result = Some(mark);
-                } else {
-                    break;
-                }
-            }
-            debug!(
-                "resolve_crate_root: found semi-opaque mark {:?} {:?}",
-                result,
-                result.map(|r| r.expn_data())
-            );
-            result
-        } else {
-            debug!("resolve_crate_root: not DollarCrate");
-            ctxt = ctxt.normalize_to_macros_2_0();
-            ctxt.adjust(ExpnId::root())
-        };
-        let module = match mark {
-            Some(def) => self.expn_def_scope(def),
-            None => {
-                debug!(
-                    "resolve_crate_root({:?}): found no mark (ident.span = {:?})",
-                    ident, ident.span
-                );
-                return self.graph_root.to_module();
-            }
-        };
-        let module = self.expect_module(
-            module.opt_def_id().map_or(LOCAL_CRATE, |def_id| def_id.krate).as_def_id(),
-        );
+        let krate = ident.span.ctxt().crate_for_path_root(ident.name);
+        if krate == LOCAL_CRATE {
+            return self.graph_root.to_module();
+        }
+        let module = self.expect_module(krate.as_def_id());
         debug!(
             "resolve_crate_root({:?}): got module {:?} ({:?}) (ident.span = {:?})",
             ident,
@@ -2687,7 +2634,7 @@ impl<'ra, 'tcx> Resolver<'ra, 'tcx> {
             return None;
         }
 
-        let def_id = self.partial_res_map.get(&expr.id)?.full_res()?.opt_def_id()?;
+        let def_id = self.partial_res_map.get(expr.id)?.full_res()?.opt_def_id()?;
 
         // We only support cross-crate argument rewriting. Uses
         // within the same crate should be updated to use the new
