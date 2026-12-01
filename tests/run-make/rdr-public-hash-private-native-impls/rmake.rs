@@ -17,6 +17,7 @@ fn caller() {
         .input("main.rs")
         .extern_("dep", "libdep.rlib")
         .arg("-Zpublic-api-hash")
+        .arg("-Zemit-rlink")
         .arg("-Ztemps-dir=objects")
         .run();
 }
@@ -50,19 +51,12 @@ fn main() {
     let baseline = library();
     caller();
     run("main").assert_stdout_equals("1 1\n");
-    rustc()
-        .input("main.rs")
-        .extern_("dep", "libdep.rlib")
-        .arg("-Zpublic-api-hash")
-        .arg("-Zno-link")
-        .arg("-Ztemps-dir=objects")
-        .run();
 
     // The caller instantiates Layout's size, but never selects its private method or From<Input>.
     let edited = original.replace("    fn adjusted", "\n    fn adjusted").replace("+ 1", "+ 2");
     rfs::write("hidden.rs", &edited);
     assert_eq!(baseline, library());
-    rustc().input("main.rlink").arg("-Zlink-only").run();
+    rustc().input("main.rlink").arg("-Zemit-rlink").arg("-Zlink-only").run();
     run("main").assert_stdout_equals("1 2\n");
 
     // Changing that same private type's layout must invalidate the caller's generic code.
