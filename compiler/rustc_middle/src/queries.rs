@@ -1650,6 +1650,11 @@ rustc_queries! {
         desc { "finding trait impls of `{}`", tcx.def_path_str(trait_id) }
     }
 
+    query trait_impls_by_const_arg(key: (DefId, DefId)) -> &'tcx ty::trait_def::ConstArgImpls<'tcx> {
+        arena_cache
+        desc { "indexing const arguments of `{}` impls for `{}`", tcx.def_path_str(key.0), tcx.def_path_str(key.1) }
+    }
+
     query specialization_graph_of(trait_id: DefId) -> Result<&'tcx specialization_graph::Graph, ErrorGuaranteed> {
         desc { "building specialization graph of trait `{}`", tcx.def_path_str(trait_id) }
         cache_on_disk
@@ -1922,6 +1927,11 @@ rustc_queries! {
     query default_field(def_id: DefId) -> Option<DefId> {
         desc { "looking up the `const` corresponding to the default for `{}`", tcx.def_path_str(def_id) }
         separate_provide_extern
+    }
+
+    /// Whether a closed associated-type definition is well-formed and satisfies its bounds.
+    query closed_associated_type_bounds_hold(key: (DefId, Ty<'tcx>)) -> bool {
+        desc { "checking closed bounds on `{}` for `{}`", tcx.def_path_str(key.0), key.1 }
     }
 
     query check_well_formed(key: LocalDefId) -> Result<(), ErrorGuaranteed> {

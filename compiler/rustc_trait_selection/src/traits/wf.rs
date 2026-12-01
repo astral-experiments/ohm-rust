@@ -15,6 +15,7 @@ use rustc_middle::ty::{
 use rustc_session::diagnostics::feature_err;
 use rustc_span::def_id::{DefId, LocalDefId};
 use rustc_span::{Span, bug, sym};
+use smallvec::SmallVec;
 use tracing::{debug, instrument};
 
 use crate::infer::InferCtxt;
@@ -352,6 +353,18 @@ impl<'a, 'tcx> WfPredicates<'a, 'tcx> {
             return self.out;
         }
 
+        // Return the existing list when resolution and normalization have no work.
+        // Errors must still pass through resolve_vars_if_possible to taint the context.
+        let flags = ty::TypeFlags::HAS_ALIAS
+            | ty::TypeFlags::HAS_ERROR
+            | (ty::TypeFlags::HAS_INFER - ty::TypeFlags::HAS_RE_INFER);
+        if self.out.iter().all(|obligation| !obligation.predicate.has_type_flags(flags)) {
+            for obligation in &self.out {
+                assert!(!obligation.has_escaping_bound_vars());
+            }
+            return self.out;
+        }
+
         let cause = self.cause(ObligationCauseCode::WellFormed(None));
         let param_env = self.param_env;
         let mut obligations = PredicateObligations::with_capacity(self.out.len());
@@ -599,7 +612,7 @@ impl<'a, 'tcx> WfPredicates<'a, 'tcx> {
 
         let tcx = self.tcx();
         let mut head = (def_id, tcx.clauses_of(def_id));
-        let mut inner_levels = Vec::new(); // only allocates if a parent chain exists
+        let mut inner_levels = SmallVec::<[_; 4]>::new();
         while let Some(parent) = head.1.parent {
             inner_levels.push(head);
             head = (parent, tcx.clauses_of(parent));

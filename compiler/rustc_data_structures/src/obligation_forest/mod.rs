@@ -75,6 +75,7 @@ use std::fmt::Debug;
 use std::hash;
 use std::marker::PhantomData;
 
+use smallvec::{SmallVec, smallvec};
 use thin_vec::ThinVec;
 use tracing::debug;
 
@@ -97,6 +98,8 @@ pub trait ForestObligation: Clone + Debug {
 
 pub trait ObligationProcessor {
     type Obligation: ForestObligation;
+    /// Children may use a smaller representation until they enter the forest.
+    type Child;
     type Error: Debug;
     type OUT: OutcomeTrait<Obligation = Self::Obligation, Error = Error<Self::Obligation, Self::Error>>;
 
@@ -115,7 +118,14 @@ pub trait ObligationProcessor {
     fn process_obligation(
         &mut self,
         obligation: &mut Self::Obligation,
-    ) -> ProcessResult<Self::Obligation, Self::Error>;
+    ) -> ProcessResult<Self::Child, Self::Error>;
+
+    /// Prepares a child for insertion, or returns `None` if it is already satisfied.
+    fn prepare_child(
+        &self,
+        parent: &Self::Obligation,
+        child: Self::Child,
+    ) -> Option<Self::Obligation>;
 
     /// As we do the cycle check, we invoke this callback when we
     /// encounter an actual cycle. `cycle` is an iterator that starts
@@ -190,7 +200,7 @@ struct Node<O> {
 
     /// Obligations that depend on this obligation for their completion. They
     /// must all be in a non-pending state.
-    dependents: Vec<usize>,
+    dependents: SmallVec<[usize; 2]>,
 
     /// If true, `dependents[0]` points to a "parent" node, which requires
     /// special treatment upon error but is otherwise treated the same.
@@ -208,7 +218,11 @@ impl<O> Node<O> {
         Node {
             obligation,
             state: Cell::new(NodeState::Pending),
-            dependents: if let Some(parent_index) = parent { vec![parent_index] } else { vec![] },
+            dependents: if let Some(parent_index) = parent {
+                smallvec![parent_index]
+            } else {
+                smallvec![]
+            },
             has_parent: parent.is_some(),
             obligation_tree_id,
         }
@@ -478,6 +492,11 @@ impl<O: ForestObligation> ObligationForest<O> {
                         node.state.set(NodeState::Success);
 
                         for child in children {
+                            let Some(child) =
+                                processor.prepare_child(&self.nodes[index].obligation, child)
+                            else {
+                                continue;
+                            };
                             let st = self.register_obligation_at(child, Some(index));
                             if let Err(()) = st {
                                 // Error already reported - propagate it
