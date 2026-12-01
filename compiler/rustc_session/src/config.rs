@@ -1507,6 +1507,8 @@ impl Default for Options {
             test: false,
             incremental: None,
             incremental_driver_hash: None,
+            ohm_worktree_input_paths: false,
+            ohm_worktree_source_paths: false,
             unstable_opts,
             prints: Vec::new(),
             cg: Default::default(),
@@ -1550,12 +1552,34 @@ impl Options {
             || self.unstable_opts.query_dep_graph
     }
 
+    /// Cargo's automatic remap marks physical input and runtime filenames separately.
+    pub(crate) fn ohm_worktree_path_options(&self) -> (bool, bool) {
+        let inputs = self.unstable_opts.remap_cwd_prefix.is_some()
+            && std::env::var_os("__CARGO_OHM_WORKTREE_INPUT_PATHS").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+        let sources = inputs
+            && std::env::var_os("__CARGO_OHM_WORKTREE_SOURCE_PATHS")
+                .is_some_and(|root| Path::new(&root).is_absolute());
+        (inputs, sources)
+    }
+
     pub fn file_path_mapping(&self) -> FilePathMapping {
+        let (_, local_sources) = self.ohm_worktree_path_options();
+        // Cargo omits --remap-path-scope for rustdoc because it requires -Zunstable-options.
+        // Keep the automatic prefix out of diagnostics and documentation coverage. Cargo
+        // clears the local-sources marker when the user supplies a prefix or scope.
+        let scope = if self.actually_rustdoc && local_sources {
+            self.remap_path_scope
+                & (RemapPathScopeComponents::MACRO | RemapPathScopeComponents::DEBUGINFO)
+        } else {
+            self.remap_path_scope
+        };
         file_path_mapping(
             self.remap_path_prefix.clone(),
             self.unstable_opts.remap_cwd_prefix.as_deref(),
-            self.remap_path_scope,
+            scope,
         )
+        .with_worktree_source_paths(local_sources)
     }
 
     /// Returns `true` if there will be an output file generated.
@@ -3097,6 +3121,8 @@ pub fn build_session_options(early_dcx: &mut EarlyDiagCtxt, matches: &getopts::M
         test,
         incremental,
         incremental_driver_hash: None,
+        ohm_worktree_input_paths: false,
+        ohm_worktree_source_paths: false,
         unstable_opts,
         prints,
         cg,

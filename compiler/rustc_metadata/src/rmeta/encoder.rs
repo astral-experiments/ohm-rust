@@ -1215,6 +1215,10 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
             match source_file.name {
                 FileName::Real(ref original_file_name) => {
                     let mut adapted_file_name = original_file_name.clone();
+                    if source_file.name.has_worktree_source_path() {
+                        let _ =
+                            self.tcx.env_var_os(sym::ohm_worktree_source_paths.as_str().as_ref());
+                    }
                     adapted_file_name.update_for_crate_metadata();
                     adapted_source_file.name = FileName::Real(adapted_file_name);
                 }
@@ -3840,12 +3844,6 @@ fn encode_crate_root<'tcx, 'h, M: MetadataEncoder<'tcx>>(
             ecx.opaque.file().metadata().unwrap().len(),
         );
 
-        if M::HASH_PUBLIC_API
-            && tcx.dep_graph.is_fully_enabled()
-            && tcx.sess.opts.unstable_opts.metadata_crate_hash
-        {
-            let _ = tcx.ohm_metadata_input_hashes(());
-        }
         (root.position.get(), unhashed.position.get(), crate_hashes.public_hash)
     });
 }
