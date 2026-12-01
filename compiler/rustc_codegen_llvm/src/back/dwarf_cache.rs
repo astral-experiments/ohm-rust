@@ -79,8 +79,16 @@ pub(super) struct Entry {
     split: Option<(PathBuf, PathBuf)>,
 }
 
+/// Copy and release an optional LLVM buffer subject to the work-product size limit.
+pub(super) fn copy_buffer(buffer: Option<&'static mut llvm::Buffer>) -> Option<Vec<u8>> {
+    copy_buffer_bounded(buffer?, MAXIMUM)
+}
+
 fn line_proof(module: &llvm::Module, budget: usize) -> Option<Vec<u8>> {
-    let buffer = unsafe { llvm::LLVMRustDwarfLineCertificate(module) }?;
+    copy_buffer_bounded(unsafe { llvm::LLVMRustDwarfLineCertificate(module) }?, budget)
+}
+
+fn copy_buffer_bounded(buffer: &'static mut llvm::Buffer, budget: usize) -> Option<Vec<u8>> {
     let size = unsafe { llvm::LLVMRustBufferLen(buffer) };
     let proof = (size <= budget).then(|| unsafe {
         slice::from_raw_parts(llvm::LLVMRustBufferPtr(buffer), size).to_owned()
@@ -145,6 +153,8 @@ impl Entry {
                 )
             }
             SplitDebuginfo::Off => {
+                // The optimizer and the certificate must see the same initializer.
+                unsafe { llvm::LLVMRustDwarfStableDeadLocations(module.module_llvm.llmod()) };
                 let (exact, lines) = if unsafe { llvm::LLVMRustCanReplayDwarfLineScopes() }
                     && let Some(lines) = line_proof(module.module_llvm.llmod(), MAXIMUM - 124)
                 {
@@ -303,6 +313,14 @@ impl Entry {
         let expected = self.previous.as_ref()?.get(56..88)?;
         let object = read_file(&self.donor_object)?;
         (expected == digest(&object)).then_some(object)
+    }
+
+    pub(super) fn normalized_proofs(&self) -> Option<(&[u8], &[u8])> {
+        let old = self.previous.as_ref()?;
+        if self.exact.is_some() || old[..8] != NORMALIZED_MAGIC[..] {
+            return None;
+        }
+        Some((proofs(old)?.0, &self.proof))
     }
 
     pub(super) fn install_typed(&self, bytes: &[u8]) -> Option<CompiledModule> {
