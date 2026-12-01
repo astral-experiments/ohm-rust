@@ -9,7 +9,9 @@ use rustc_data_structures::memmap::Mmap;
 use rustc_data_structures::sync::{HashMapExt, Lock, RwLock};
 use rustc_data_structures::unhash::UnhashMap;
 use rustc_data_structures::unord::{UnordMap, UnordSet};
-use rustc_hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE, LocalDefId, StableCrateId};
+use rustc_hir::def_id::{
+    CrateNum, DefId, DefIdSet, DefIndex, LOCAL_CRATE, LocalDefId, StableCrateId,
+};
 use rustc_hir::definitions::DefPathHash;
 use rustc_index::IndexVec;
 use rustc_macros::{Decodable, Encodable};
@@ -27,7 +29,7 @@ use rustc_span::{
 use crate::dep_graph::{DepNodeIndex, QuerySideEffect, SerializedDepNodeIndex};
 use crate::mir::interpret::{AllocDecodingSession, AllocDecodingState};
 use crate::mir::{self, interpret};
-use crate::mono::MonoItem;
+use crate::mono::{CodegenUnit, MonoItem};
 use crate::ty::codec::{RefDecodable, TyDecoder, TyEncoder, forward_all_decoder_methods_to};
 use crate::ty::{self, Ty, TyCtxt};
 
@@ -715,6 +717,7 @@ macro_rules! impl_decodable_via_ref_decodable_for_foreign_types {
 
 impl_decodable_via_ref_decodable_for_foreign_types! {
     // tidy-alphabetical-start
+    &'tcx DefIdSet,
     &'tcx IndexVec<mir::Promoted, mir::Body<'tcx>>,
     &'tcx UnordMap<DefId, ty::EarlyBinder<'tcx, Ty<'tcx>>>,
     &'tcx UnordSet<LocalDefId>,
@@ -723,6 +726,7 @@ impl_decodable_via_ref_decodable_for_foreign_types! {
         rustc_middle::middle::exported_symbols::SymbolExportInfo,
     )],
     &'tcx [(ty::Clause<'tcx>, Span)],
+    &'tcx [CodegenUnit<'tcx>],
     &'tcx [DefId],
     &'tcx [Spanned<MonoItem<'tcx>>],
     &'tcx [ty::Variance],
