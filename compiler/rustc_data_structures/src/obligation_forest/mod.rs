@@ -103,17 +103,12 @@ pub trait ObligationProcessor {
     type Error: Debug;
     type OUT: OutcomeTrait<Obligation = Self::Obligation, Error = Error<Self::Obligation, Self::Error>>;
 
-    /// Implementations can provide a fast-path to obligation-processing
-    /// by counting the prefix of the passed iterator for which
-    /// `needs_process_obligation` would return false.
-    fn skippable_obligations<'a>(
-        &'a self,
-        _it: impl Iterator<Item = &'a Self::Obligation>,
-    ) -> usize {
-        0
+    /// Selects pending obligations that might make progress. The forest drops
+    /// the filter before processing an obligation so it can borrow inference
+    /// state while traversing unchanged obligations.
+    fn obligation_filter(&self) -> impl Fn(&Self::Obligation) -> bool {
+        |_| true
     }
-
-    fn needs_process_obligation(&self, _obligation: &Self::Obligation) -> bool;
 
     fn process_obligation(
         &mut self,
@@ -168,6 +163,12 @@ pub struct ObligationForest<O: ForestObligation> {
     /// that the `u32`-to-`usize` conversions that would be required are
     /// significant, and space considerations are not important.
     nodes: Vec<Node<O>>,
+
+    /// Number of nodes left at the last fixpoint. This prefix still participates
+    /// in selection, but its states and edges need no further propagation until
+    /// a node in it changes state or a new tree depends on one of its nodes.
+    /// In either case we reset the length to zero.
+    stalled_len: usize,
 
     /// A cache of predicates that have been successfully completed.
     done_cache: FxHashSet<O::CacheKey>,
@@ -333,6 +334,7 @@ mod helper {
         pub fn new() -> ObligationForest<O> {
             ObligationForest {
                 nodes: vec![],
+                stalled_len: 0,
                 done_cache: Default::default(),
                 active_cache: Default::default(),
                 reused_node_vec: vec![],
@@ -369,6 +371,10 @@ impl<O: ForestObligation> ObligationForest<O> {
             Entry::Occupied(o) => {
                 let node = &mut self.nodes[*o.get()];
                 if let Some(parent_index) = parent {
+                    // Adding this edge joins the new trees to the stalled prefix.
+                    if *o.get() < self.stalled_len {
+                        self.stalled_len = 0;
+                    }
                     // If the node is already in `active_cache`, it has already
                     // had its chance to be marked with a parent. So if it's
                     // not already present, just dump `parent` into the
@@ -413,6 +419,7 @@ impl<O: ForestObligation> ObligationForest<O> {
             .map(|(index, _node)| Error { error: error.clone(), backtrace: self.error_at(index) })
             .collect();
 
+        self.stalled_len = 0;
         self.compress(|_| assert!(false));
         errors
     }
@@ -454,26 +461,19 @@ impl<O: ForestObligation> ObligationForest<O> {
         loop {
             let mut has_changed = false;
 
-            // This is the super fast path for cheap-to-check conditions.
-            let mut index =
-                processor.skippable_obligations(self.nodes.iter().map(|n| &n.obligation));
-
-            // Note that the loop body can append new nodes, and those new nodes
-            // will then be processed by subsequent iterations of the loop.
-            //
-            // We can't use an iterator for the loop because `self.nodes` is
-            // appended to and the borrow checker would complain. We also can't use
-            // `for index in 0..self.nodes.len() { ... }` because the range would
-            // be computed with the initial length, and we would miss the appended
-            // nodes. Therefore we use a `while` loop.
-            while let Some(node) = self.nodes.get_mut(index) {
-                // This is the moderately fast path when the prefix skipping above didn't work out.
-                if node.state.get() != NodeState::Pending
-                    || !processor.needs_process_obligation(&node.obligation)
-                {
-                    index += 1;
-                    continue;
-                }
+            // Processing one obligation may change the next one's readiness
+            // and append more nodes. Search again after each attempt.
+            let mut index = 0;
+            while index < self.nodes.len() {
+                let next = {
+                    let ready = processor.obligation_filter();
+                    self.nodes[index..].iter().position(|node| {
+                        node.state.get() == NodeState::Pending && ready(&node.obligation)
+                    })
+                };
+                let Some(offset) = next else { break };
+                index += offset;
+                let node = &mut self.nodes[index];
 
                 // `processor.process_obligation` can modify the predicate within
                 // `node.obligation`, and that predicate is the key used for
@@ -489,6 +489,9 @@ impl<O: ForestObligation> ObligationForest<O> {
                     ProcessResult::Changed(children) => {
                         // We are not (yet) stalled.
                         has_changed = true;
+                        if index < self.stalled_len {
+                            self.stalled_len = 0;
+                        }
                         node.state.set(NodeState::Success);
 
                         for child in children {
@@ -506,6 +509,7 @@ impl<O: ForestObligation> ObligationForest<O> {
                         }
                     }
                     ProcessResult::Error(err) => {
+                        self.stalled_len = 0;
                         has_changed = true;
                         outcome.record_error(Error { error: err, backtrace: self.error_at(index) });
                     }
@@ -520,6 +524,7 @@ impl<O: ForestObligation> ObligationForest<O> {
             // state. (Note that this will occur if we invoke
             // `process_obligations` with no pending obligations.)
             if !has_changed {
+                self.stalled_len = self.nodes.len();
                 break;
             }
 
@@ -567,8 +572,8 @@ impl<O: ForestObligation> ObligationForest<O> {
     /// Mark all `Waiting` nodes as `Success`, except those that depend on a
     /// pending node.
     fn mark_successes(&self) {
-        // Convert all `Waiting` nodes to `Success`.
-        for node in &self.nodes {
+        // Only trees outside the stalled prefix can have made progress.
+        for node in &self.nodes[self.stalled_len..] {
             if node.state.get() == NodeState::Waiting {
                 node.state.set(NodeState::Success);
             }
@@ -576,7 +581,7 @@ impl<O: ForestObligation> ObligationForest<O> {
 
         // Convert `Success` nodes that depend on a pending node back to
         // `Waiting`.
-        for node in &self.nodes {
+        for node in &self.nodes[self.stalled_len..] {
             if node.state.get() == NodeState::Pending {
                 // This call site is hot.
                 self.inlined_mark_dependents_as_waiting(node);
@@ -614,7 +619,7 @@ impl<O: ForestObligation> ObligationForest<O> {
         P: ObligationProcessor<Obligation = O>,
     {
         let mut stack = std::mem::take(&mut self.reused_node_vec);
-        for (index, node) in self.nodes.iter().enumerate() {
+        for (index, node) in self.nodes.iter().enumerate().skip(self.stalled_len) {
             // For some benchmarks this state test is extremely hot. It's a win
             // to handle the no-op cases immediately to avoid the cost of the
             // function call.
@@ -667,15 +672,34 @@ impl<O: ForestObligation> ObligationForest<O> {
     #[inline(never)]
     fn compress(&mut self, mut outcome_cb: impl FnMut(&O)) {
         debug_assert!(self.reused_node_vec.is_empty());
-        // When every node completed, there are no surviving indices to rewrite.
-        // Clearing the active cache also removes keys changed during processing.
-        if self.nodes.iter().all(|node| node.state.get() == NodeState::Done) {
-            for node in &self.nodes {
-                self.done_cache.insert(node.obligation.as_cache_key());
+        // A completed suffix cannot have any pending descendants. Otherwise
+        // mark_successes would have kept their parents waiting. Removing the
+        // suffix leaves every surviving index and edge unchanged.
+        let Some(first) = self.nodes[self.stalled_len..]
+            .iter()
+            .position(|node| matches!(node.state.get(), NodeState::Done | NodeState::Error))
+        else {
+            return;
+        };
+        let first = self.stalled_len + first;
+        if self.nodes[first..].iter().all(|node| node.state.get() == NodeState::Done) {
+            let mut stale_keys = false;
+            for (offset, node) in self.nodes[first..].iter().enumerate() {
+                let key = node.obligation.as_cache_key();
+                if first != 0 {
+                    stale_keys |= self.active_cache.remove(&key) != Some(first + offset);
+                }
+                self.done_cache.insert(key);
                 outcome_cb(&node.obligation);
             }
-            self.nodes.clear();
-            self.active_cache.clear();
+            self.nodes.truncate(first);
+            if first == 0 {
+                self.active_cache.clear();
+            } else if stale_keys {
+                // Processing can change a node's key. Drop any original keys
+                // that still refer to a removed node.
+                self.active_cache.retain(|_, index| *index < first);
+            }
             return;
         }
 
