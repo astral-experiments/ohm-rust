@@ -1241,7 +1241,7 @@ pub(crate) fn check_static_item<'tcx>(
         let is_structurally_foreign_item = || {
             let tail = tcx.struct_tail_raw(
                 item_ty,
-                &ObligationCause::dummy(),
+                || DUMMY_SP,
                 |ty| wfcx.deeply_normalize(span, loc, ty),
                 || {},
             );
@@ -1583,7 +1583,7 @@ pub(super) fn check_where_clauses<'tcx>(wfcx: &WfCheckingCtxt<'_, 'tcx>, def_id:
             let cause = traits::ObligationCause::new(
                 sp,
                 wfcx.body_def_id,
-                ObligationCauseCode::WhereClause(def_id.to_def_id(), sp),
+                ObligationCauseCode::WhereClause(def_id.to_def_id(), sp.into()),
             );
             Obligation::new(tcx, cause, wfcx.param_env, clause)
         });
@@ -1611,7 +1611,7 @@ pub(super) fn check_where_clauses<'tcx>(wfcx: &WfCheckingCtxt<'_, 'tcx>, def_id:
                 let cause = traits::ObligationCause::new(
                     sp,
                     wfcx.body_def_id,
-                    ObligationCauseCode::WhereClause(def_id.to_def_id(), sp),
+                    ObligationCauseCode::WhereClause(def_id.to_def_id(), sp.into()),
                 );
                 Obligation::new(tcx, cause, wfcx.param_env, pred_binder)
             })
