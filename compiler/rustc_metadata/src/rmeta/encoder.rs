@@ -2465,6 +2465,50 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         (encoded, hasher.finish())
     }
 
+    /// A cfg trace keeps locations for both the attribute and its nested predicates.
+    /// For terminal checks, identify those predicates by their positions in the attribute.
+    fn record_cfg_trace(
+        &mut self,
+        entries: &[(rustc_attr_ir::CfgEntry, Span)],
+    ) -> Option<Fingerprint> {
+        use rustc_attr_ir::CfgEntry;
+
+        fn record(
+            entry: &CfgEntry,
+            attr: Span,
+            spans: &mut FxHashSet<Span>,
+            hash: &mut StableHasher,
+        ) -> Option<()> {
+            let span = entry.span();
+            if span.is_dummy() || !span.ctxt().is_root() || !attr.contains(span) {
+                return None;
+            }
+            (span.lo() - attr.lo()).0.hash(hash);
+            (span.hi() - attr.lo()).0.hash(hash);
+            spans.insert(span);
+            match entry {
+                CfgEntry::All(subs, _) | CfgEntry::Any(subs, _) => {
+                    for sub in subs {
+                        record(sub, attr, spans, hash)?;
+                    }
+                }
+                CfgEntry::Not(sub, _) => record(sub, attr, spans, hash)?,
+                CfgEntry::Bool(..) | CfgEntry::NameValue { .. } | CfgEntry::Version(..) => {}
+            }
+            Some(())
+        }
+
+        let mut hash = StableHasher::new();
+        for (entry, span) in entries {
+            if !span.ctxt().is_root() {
+                return None;
+            }
+            self.record_declaration_span(*span)?.hash(&mut hash);
+            record(entry, *span, &mut self.declaration_spans, &mut hash)?;
+        }
+        Some(hash.finish())
+    }
+
     fn encode_attrs<'h>(&mut self, def_id: LocalDefId, hcx: &mut impl PublicApiHashState<'h>) {
         let tcx = self.tcx;
         let mut state = AnalyzeAttrState {
@@ -2488,6 +2532,16 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
             |ecx, attr| {
                 let continuation = std::mem::take(&mut previous_line_doc);
                 match attr {
+                    rustc_attr_ir::Attribute::Parsed(AttributeKind::CfgTrace(entries))
+                        if ecx.hash_declaration_text =>
+                    {
+                        let text = ecx.record_cfg_trace(entries);
+                        if text.is_none() {
+                            // Fall back to recording exact locations for the entire row.
+                            ecx.declaration_spans.clear();
+                        }
+                        text.map(DeclarationHash::Text)
+                    }
                     rustc_attr_ir::Attribute::Parsed(AttributeKind::DocComment {
                         span,
                         kind,
@@ -3433,6 +3487,11 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         let (_, macro_def, _) = tcx.hir_expect_item(def_id).expect_macro();
         self.tables.is_macro_rules.set_local_hashed(def_id, macro_def.macro_rules, hcx);
         record!(self.tables.macro_definition[def_id.to_def_id()] <- &*macro_def.body, hcx);
+        // A reexported macro can resolve `$crate::path` in a downstream crate.
+        // Its tokens alone do not record the definitions that path can name.
+        self.with_record_mode(RecordMode::From(def_id.into()), |ecx| {
+            ecx.record_encoded_index(CRATE_DEF_ID);
+        });
     }
 
     fn encode_native_libraries<'h>(
@@ -4036,6 +4095,7 @@ fn prefetch_mir(tcx: TyCtxt<'_>) {
 // will allow us to slice the metadata to the precise length that we just
 // generated regardless of trailing bytes that end up in it.
 
+#[derive(Default)]
 pub struct EncodedMetadata {
     // The declaration order matters because `full_metadata` should be dropped
     // before `_temp_dir`.
@@ -4506,12 +4566,7 @@ fn encode_fresh_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>, 
                 if !opts.public_api_hash || is_proc_macro {
                     encode_crate_root::<DefIndexDefIdEncoder>(tcx, path, hcx, &mut hashes);
                 } else if opts.metadata_crate_hash
-                    && (opts.ohm_prefer_full_crate_hash
-                        || (opts.ohm_shared_stages
-                            && !opts.ohm_terminal_check_hash
-                            && tcx.sess.opts.incremental.is_none()
-                            && !tcx.sess.opts.output_types.should_codegen()
-                            && tcx.sess.opts.lint_cap == Some(rustc_lint_defs::Level::Allow)))
+                    && (opts.ohm_prefer_full_crate_hash || tcx.is_capped_library_check())
                 {
                     // Cargo checks registry libraries without incremental state and caps their
                     // lints. A new package version also changes its identity, so distinguishing
@@ -4551,6 +4606,27 @@ fn encode_fresh_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>, 
     }
 }
 
+/// A metadata-only rlib has no native code whose identity depends on private HIR.
+/// The metadata digest already includes everything exported, including MIR for const eval.
+/// Retain private source and environment edits in the SVH without hashing every HIR owner.
+fn hash_check_inputs(tcx: TyCtxt<'_>) -> Fingerprint {
+    tcx.with_stable_hashing_context(|mut hcx| {
+        // File registration and environment reads can occur in different orders.
+        let mut hash = Fingerprint::ZERO;
+        for file in tcx.sess.source_map().files().iter().filter(|f| !f.is_imported()) {
+            let mut hasher = StableHasher::new();
+            (0u8, file.stable_id, file.src_hash).stable_hash(&mut hcx, &mut hasher);
+            hash = hash.combine_commutative(hasher.finish());
+        }
+        for input in tcx.sess.env_depinfo.borrow().iter() {
+            let mut hasher = StableHasher::new();
+            (1u8, *input).stable_hash(&mut hcx, &mut hasher);
+            hash = hash.combine_commutative(hasher.finish());
+        }
+        hash
+    })
+}
+
 fn with_encode_metadata_header<'tcx, M: MetadataEncoder<'tcx>>(
     tcx: TyCtxt<'tcx>,
     path: &Path,
@@ -4568,10 +4644,12 @@ fn with_encode_metadata_header<'tcx, M: MetadataEncoder<'tcx>>(
     if metadata_crate_hash {
         // Fold in inputs that are not part of the encoded metadata bytes, reduced to a single
         // fingerprint via the stable hasher and then mixed into the byte digest.
-        let hir_body_hash = if M::PUBLIC_API_FORMAT && tcx.dep_graph.is_fully_enabled() {
+        let body_hash = if M::PUBLIC_API_FORMAT && tcx.dep_graph.is_fully_enabled() {
             // Record this dependency last. The prefix proof needs the encoder's other inputs
             // checked before a private HIR edit stops normal green marking.
             tcx.dep_graph.with_ignore(|| tcx.ohm_metadata_input_hashes(()).0)
+        } else if tcx.is_capped_library_check() {
+            hash_check_inputs(tcx)
         } else {
             compute_hir_hash(tcx)
         };
@@ -4579,8 +4657,8 @@ fn with_encode_metadata_header<'tcx, M: MetadataEncoder<'tcx>>(
             let mut hasher = StableHasher::new();
             // Add dep_tracking_hash to ensure the SVH changes when any tracked flag changes.
             tcx.sess.opts.dep_tracking_hash(true).stable_hash(&mut hcx, &mut hasher);
-            // Add HIR hash for untracked elements, e.g. DefKind::GlobalAsm.
-            hir_body_hash.stable_hash(&mut hcx, &mut hasher);
+            // Cover bodies and other inputs absent from the metadata bytes.
+            body_hash.stable_hash(&mut hcx, &mut hasher);
             hasher.finish()
         });
         metadata_hasher.lock().unwrap().write(&supplement.to_le_bytes());
