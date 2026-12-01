@@ -11,6 +11,7 @@ use rustc_hir::def::Namespace::{TypeNS, ValueNS};
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::middle::resolve::PerOwnerResolverData;
 use rustc_middle::ty::TyCtxtFeed;
+use rustc_span::hygiene::LocalExpnId;
 use rustc_span::{Span, Symbol, span_bug, sym};
 use tracing::{debug, instrument};
 
@@ -67,8 +68,10 @@ impl<'a, 'ra, 'tcx> DefCollector<'a, 'ra, 'tcx> {
 
     fn with_parent<F: FnOnce(&mut Self)>(&mut self, parent_def: LocalDefId, f: F) {
         let orig_parent_def = mem::replace(&mut self.invocation_parent.parent_def, parent_def);
+        let preceding = self.invocation_parent.preceding_source_item.take();
         f(self);
         self.invocation_parent.parent_def = orig_parent_def;
+        self.invocation_parent.preceding_source_item = preceding;
     }
 
     pub(super) fn with_owner<F: FnOnce(&mut Self, TyCtxtFeed<'tcx, LocalDefId>)>(
@@ -223,11 +226,20 @@ impl<'a, 'ra, 'tcx> visit::Visitor<'a> for DefCollector<'a, 'ra, 'tcx> {
                     this.r.local_macro_map.insert(feed.def_id(), this.r.arenas.alloc_macro(ext));
                 }
 
-                this.with_parent(feed.def_id(), |this| {
+                let def_id = feed.def_id();
+                this.with_parent(def_id, |this| {
                     this.with_impl_trait(ImplTraitContext::Existential, |this| {
                         this.brg_visit_item(i, feed)
                     })
                 });
+                if def_kind.is_adt()
+                    && this.r.tcx.sess.opts.incremental.is_some()
+                    && this.parent_scope.expansion == LocalExpnId::ROOT
+                    && !i.span.is_dummy()
+                    && i.span.ctxt().is_root()
+                {
+                    this.invocation_parent.preceding_source_item = Some(def_id);
+                }
             },
         );
     }
@@ -396,6 +408,8 @@ impl<'a, 'ra, 'tcx> visit::Visitor<'a> for DefCollector<'a, 'ra, 'tcx> {
             AssocItemKind::MacCall(..) => {
                 self.visit_macro_invoc(i.id);
                 self.visit_assoc_item_mac_call(i, ctxt);
+                // The placeholder can expand into zero or more members.
+                self.invocation_parent.preceding_source_item = None;
                 return;
             }
             AssocItemKind::DelegationMac(..) => {
@@ -404,9 +418,30 @@ impl<'a, 'ra, 'tcx> visit::Visitor<'a> for DefCollector<'a, 'ra, 'tcx> {
         };
 
         self.with_owner(i.id, Some(ident.name), def_kind, i.span, |this, feed| {
-            this.with_parent(feed.def_id(), |this| {
+            let def_id = feed.def_id();
+            let previous = this.invocation_parent.preceding_source_item;
+            this.with_parent(def_id, |this| {
+                // An attribute on an impl can stamp a generated method with
+                // the impl's location, even when calls inside the method
+                // retain source locations following the previous method.
+                if previous.is_some()
+                    && this.parent_scope.expansion != LocalExpnId::ROOT
+                    && def_kind == DefKind::AssocFn
+                    && !i.span.is_dummy()
+                    && !i.span.ctxt().is_root()
+                {
+                    this.invocation_parent.preceding_source_item = previous;
+                }
                 this.brg_visit_assoc_item(i, ctxt, ident, ns, feed)
             });
+
+            this.invocation_parent.preceding_source_item =
+                (matches!(ctxt, visit::AssocCtxt::Impl { of_trait: false })
+                    && matches!(&i.kind, AssocItemKind::Fn(f) if f.body.is_some())
+                    && this.r.tcx.sess.opts.incremental.is_some()
+                    && !i.span.is_dummy()
+                    && i.span.ctxt().is_root())
+                .then_some(def_id);
         })
     }
 
