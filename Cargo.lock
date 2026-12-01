@@ -5155,6 +5155,7 @@ dependencies = [
  "itertools",
  "regex",
  "rustfmt-config_proc_macro",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
@@ -5168,6 +5169,8 @@ dependencies = [
  "unicode-properties",
  "unicode-segmentation",
  "unicode-width 0.1.14",
+ "winapi-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
