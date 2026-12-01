@@ -327,6 +327,16 @@ pub type TargetMachineFactoryFn<B> = Arc<
 >;
 
 /// Additional resources used by optimize_and_codegen (not module specific)
+/// A local file identity supplied by the frontend that produced the debug info.
+/// The bytes are fetched lazily and must still match the frontend's source hash.
+#[derive(Clone, Encodable, Decodable)]
+pub struct DwarfSourceFile {
+    pub directory: String,
+    pub filename: String,
+    pub path: PathBuf,
+    pub hash: rustc_span::SourceFileHash,
+}
+
 #[derive(Clone, Encodable, Decodable)]
 pub struct CodegenContext {
     // Resources needed when running LTO
@@ -366,6 +376,10 @@ pub struct CodegenContext {
     pub thinlto_cache_dir: Option<PathBuf>,
     /// Per-output cache of quiet non-LTO objects following a foreign-span observation.
     pub observer_object_cache: Option<(PathBuf, Fingerprint)>,
+    pub dwarf_line_cache: Option<Fingerprint>,
+    pub dwarf_typed_sources: Arc<Vec<DwarfSourceFile>>,
+    /// Native emission can start in a fresh target machine for this primary package.
+    pub try_optimized_dwarf: bool,
     /// `Some(limit)` if the codegen should be run in parallel.
     ///
     /// Depends on [`WriteBackendMethods::supports_parallel()`] and `--jobs-backend`.
@@ -438,6 +452,7 @@ pub(crate) fn start_async_codegen<B: WriteBackendMethods>(
     regular_config: Arc<ModuleConfig>,
     allocator_config: Arc<ModuleConfig>,
     allocator_module: Option<ModuleCodegen<B::Module>>,
+    try_dwarf_line_reuse: bool,
 ) -> OngoingCodegen<B> {
     let (coordinator_send, coordinator_receive) = channel();
 
@@ -454,6 +469,7 @@ pub(crate) fn start_async_codegen<B: WriteBackendMethods>(
         allocator_config,
         allocator_module,
         coordinator_send.clone(),
+        try_dwarf_line_reuse,
     );
 
     OngoingCodegen {
@@ -846,6 +862,7 @@ fn execute_optimize_work_item<B: WriteBackendMethods>(
     cgcx: &CodegenContext,
     prof: &SelfProfilerRef,
     shared_emitter: SharedEmitter,
+    tm_factory: TargetMachineFactoryFn<B>,
     mut module: ModuleCodegen<B::Module>,
 ) -> WorkItemResult<B> {
     let _timer = prof.generic_activity_with_arg("codegen_module_optimize", &*module.name);
@@ -862,6 +879,7 @@ fn execute_optimize_work_item<B: WriteBackendMethods>(
             cgcx,
             prof,
             &shared_emitter,
+            tm_factory,
             module,
             &cgcx.module_config,
         ));
@@ -960,6 +978,16 @@ fn execute_copy_from_cache_work_item(
         }
     };
 
+    // The certificate is optional. Carry it with this unchanged CGU so the next edit can
+    // validate and reuse the original object, even after an intervening no-op compilation.
+    if cgcx.dwarf_line_cache.is_some()
+        && let Some(new) = &cgcx.new_incr_comp_session_dir
+    {
+        for suffix in ["dwarf-lines", "dwarf-typed", "dwarf-typed-pending"] {
+            let name = format!("{}.{suffix}", module.name);
+            let _ = std::fs::hard_link(incr_comp_session_dir.join(&name), new.join(name));
+        }
+    }
     let dwarf_object =
         module.source.saved_files.get("dwo").as_ref().and_then(|saved_dwarf_object_file| {
             let dwarf_obj_out = object_outputs.temp_path_dwo_for_cgu(&module.name);
@@ -1291,6 +1319,7 @@ fn start_executing_work<B: WriteBackendMethods>(
     allocator_config: Arc<ModuleConfig>,
     mut allocator_module: Option<ModuleCodegen<B::Module>>,
     coordinator_send: Sender<Message<B>>,
+    try_dwarf_line_reuse: bool,
 ) -> thread::JoinHandle<Result<MaybeLtoModules<B>, ()>> {
     let sess = tcx.sess;
     let prof = sess.prof.clone();
@@ -1435,6 +1464,69 @@ fn start_executing_work<B: WriteBackendMethods>(
     })
     .flatten();
 
+    let try_optimized_dwarf = try_dwarf_line_reuse
+        && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+        && matches!(&sess.opts.target_triple, rustc_target::spec::TargetTuple::TargetTuple(t)
+                    if t.as_str() == "x86_64-unknown-linux-gnu")
+        && sess.opts.cg.target_cpu.is_none()
+        && sess.opts.cg.target_feature.is_empty()
+        && sess.opts.unstable_opts.llvm_target_feature.is_empty();
+    let dwarf_line_cache = (cfg!(target_os = "linux")
+        && sess.target.llvm_target == "x86_64-unknown-linux-gnu"
+        && sess.opts.unstable_opts.ohm_check_relink_inputs
+        && sess.opts.incremental.is_some()
+        && match sess.split_debuginfo() {
+            rustc_target::spec::SplitDebuginfo::Off => tcx.crate_types() == [CrateType::Rlib],
+            rustc_target::spec::SplitDebuginfo::Unpacked => {
+                std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+            }
+            _ => false,
+        }
+        && sess.opts.optimize == OptLevel::Less
+        && sess.opts.debuginfo == rustc_session::config::DebugInfo::LineTablesOnly
+        && sess.lto() == Lto::No
+        && sess.opts.cg.target_cpu.as_deref() != Some("native")
+        && sess.opts.cg.llvm_args.is_empty()
+        && sess.opts.unstable_opts.codegen_backend.is_none()
+        && ["LD_PRELOAD", "LD_AUDIT"]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none_or(|v| v.is_empty()))
+        && backend.supports_dwarf_line_certificates()
+        && !tcx.ohm_untracked_relink_inputs(()))
+    .then(|| {
+        let mut hasher = StableHasher::new();
+        cache_configuration()?.hash(&mut hasher);
+        try_optimized_dwarf.hash(&mut hasher);
+        if sess.split_debuginfo() != rustc_target::spec::SplitDebuginfo::Off {
+            return Some(hasher.finish());
+        }
+        // Relative compilation directories in embedded DWARF use the process cwd.
+        std::env::current_dir().ok()?.hash(&mut hasher);
+        Some(hasher.finish())
+    })
+    .flatten();
+
+    let mut dwarf_typed_sources = Vec::new();
+    if dwarf_line_cache.is_some()
+        && sess.split_debuginfo() == rustc_target::spec::SplitDebuginfo::Off
+    {
+        for file in sess.source_map().files().iter() {
+            let rustc_span::FileName::Real(name) = &file.name else { continue };
+            let Some(path) = name.local_path() else { continue };
+            if file.src.is_none() {
+                continue;
+            }
+            let (directory, filename) = name.debuginfo_directory_and_filename();
+            if let (Some(directory), Some(filename)) = (directory.to_str(), filename.to_str()) {
+                dwarf_typed_sources.push(DwarfSourceFile {
+                    directory: directory.to_owned(),
+                    filename: filename.to_owned(),
+                    path: path.to_owned(),
+                    hash: file.src_hash,
+                });
+            }
+        }
+    }
     let cgcx = CodegenContext {
         crate_types: tcx.crate_types().to_vec(),
         lto: sess.lto(),
@@ -1457,6 +1549,9 @@ fn start_executing_work<B: WriteBackendMethods>(
             .map(|incr_comp_session| (&*incr_comp_session.new_session_directory).to_owned()),
         thinlto_cache_dir,
         observer_object_cache,
+        dwarf_line_cache,
+        dwarf_typed_sources: Arc::new(dwarf_typed_sources),
+        try_optimized_dwarf,
         output_filenames: Arc::clone(tcx.output_filenames(())),
         module_config: regular_config,
         opt_level,
@@ -1695,6 +1790,7 @@ fn start_executing_work<B: WriteBackendMethods>(
                         spawn_work(
                             &cgcx,
                             &prof,
+                            &tm_factory,
                             shared_emitter.clone(),
                             coordinator_send.clone(),
                             &mut llvm_start_time,
@@ -1720,6 +1816,7 @@ fn start_executing_work<B: WriteBackendMethods>(
                             spawn_work(
                                 &cgcx,
                                 &prof,
+                                &tm_factory,
                                 shared_emitter.clone(),
                                 coordinator_send.clone(),
                                 &mut llvm_start_time,
@@ -1763,6 +1860,7 @@ fn start_executing_work<B: WriteBackendMethods>(
                     spawn_work(
                         &cgcx,
                         &prof,
+                        &tm_factory,
                         shared_emitter.clone(),
                         coordinator_send.clone(),
                         &mut llvm_start_time,
@@ -2026,6 +2124,7 @@ pub(crate) struct WorkerFatalError;
 fn spawn_work<'a, B: WriteBackendMethods>(
     cgcx: &CodegenContext,
     prof: &'a SelfProfilerRef,
+    tm_factory: &TargetMachineFactoryFn<B>,
     shared_emitter: SharedEmitter,
     coordinator_send: Sender<Message<B>>,
     llvm_start_time: &mut Option<VerboseTimingGuard<'a>>,
@@ -2035,6 +2134,7 @@ fn spawn_work<'a, B: WriteBackendMethods>(
         *llvm_start_time = Some(prof.verbose_generic_activity("LLVM_passes"));
     }
 
+    let tm_factory = Arc::clone(tm_factory);
     let cgcx = cgcx.clone();
     let prof = prof.clone();
 
@@ -2043,7 +2143,9 @@ fn spawn_work<'a, B: WriteBackendMethods>(
         let _profiler = if cgcx.time_trace { B::thread_profiler() } else { Box::new(()) };
 
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| match work {
-            WorkItem::Optimize(m) => execute_optimize_work_item(&cgcx, &prof, shared_emitter, m),
+            WorkItem::Optimize(m) => {
+                execute_optimize_work_item(&cgcx, &prof, shared_emitter, tm_factory, m)
+            }
             WorkItem::CopyPostLtoArtifacts(m) => WorkItemResult::Finished(
                 execute_copy_from_cache_work_item(&cgcx, &prof, shared_emitter, m),
             ),

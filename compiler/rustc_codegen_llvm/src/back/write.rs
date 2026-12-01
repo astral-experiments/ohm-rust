@@ -869,6 +869,7 @@ pub(crate) fn optimize_and_codegen(
     cgcx: &CodegenContext,
     prof: &SelfProfilerRef,
     shared_emitter: &SharedEmitter,
+    tm_factory: TargetMachineFactoryFn<LlvmCodegenBackend>,
     mut module: ModuleCodegen<ModuleLlvm>,
     config: &ModuleConfig,
 ) -> CompiledModule {
@@ -884,15 +885,71 @@ pub(crate) fn optimize_and_codegen(
         Ok(compiled) => return compiled,
         Err(original) => module = original,
     }
-    let diagnostics = entry.as_ref().map(|_| shared_emitter.diagnostic_count());
+    let dwarf = super::dwarf_cache::Entry::new(cgcx, &module, config);
+    if let Some(e) = &dwarf
+        && let Some(cached) = e.load()
+    {
+        return cached;
+    }
+    let (typed_hit, mut typed_update) = dwarf.as_ref().map_or((None, None), |entry| {
+        super::dwarf_typed::Attempt::prepare(cgcx, &module.module_llvm, entry)
+    });
+    if let Some(compiled) = typed_hit {
+        return compiled;
+    }
+    let diagnostics =
+        (entry.is_some() || dwarf.is_some()).then(|| shared_emitter.diagnostic_count());
     optimize(cgcx, prof, shared_emitter, &mut module, config);
     let entry =
         entry.filter(|_| unsafe { !llvm::LLVMRustModuleHasInlineAsm(module.module_llvm.llmod()) });
+    let mut dwarf =
+        dwarf.filter(|_| unsafe { !llvm::LLVMRustModuleHasInlineAsm(module.module_llvm.llmod()) });
+    let emission = dwarf
+        .as_mut()
+        // A pending early-object entry records the output of the original target machine.
+        .filter(|_| cgcx.try_optimized_dwarf && module.module_llvm.early_object.is_none())
+        .filter(|_| unsafe { llvm::LLVMRustCanReplayDwarfLineScopes() })
+        .filter(|_| Some(shared_emitter.diagnostic_count()) == diagnostics)
+        .and_then(|e| {
+            // The optimizer can leave users, metadata and target-machine state outside
+            // the bitcode. Both the proof and emission must observe the read-back input.
+            let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
+            let input = module.module_llvm.read_back_for_object(
+                cgcx,
+                &tm_factory,
+                &module.name,
+                dcx.handle(),
+            )?;
+            e.record_optimized(&input)?;
+            Some(input)
+        });
+    if let Some(e) = &dwarf
+        && Some(shared_emitter.diagnostic_count()) == diagnostics
+        && let Some(cached) = e.load_optimized()
+    {
+        return cached;
+    }
+    if let Some(emission) = emission {
+        module.module_llvm = emission;
+    }
+    if let Some(update) = typed_update.as_mut() {
+        update.observe_emission(&module.module_llvm);
+    }
     let compiled = codegen(cgcx, prof, shared_emitter, module, config);
     if let Some(entry) = entry
         && Some(shared_emitter.diagnostic_count()) == diagnostics
     {
         entry.store(&compiled);
+    }
+    if let Some(e) = dwarf
+        && Some(shared_emitter.diagnostic_count()) == diagnostics
+    {
+        e.store(&compiled);
+    }
+    if let Some(update) = typed_update
+        && Some(shared_emitter.diagnostic_count()) == diagnostics
+    {
+        update.finish(&compiled);
     }
     compiled
 }
