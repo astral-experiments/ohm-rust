@@ -1,4 +1,5 @@
 // ignore-tidy-file-filelength
+
 use core::default::Default;
 use std::borrow::Borrow;
 use std::cell::RefCell;
@@ -58,7 +59,8 @@ use twox_hash::XxHash3_128;
 
 use self::metadata_prefix::{
     MetadataPrefixManifest, MetadataPrefixManifestBuilder, hash_definition_span,
-    metadata_fingerprint, relocate_metadata_table, source_file_layout_fingerprint,
+    hash_macro_token_spans, metadata_fingerprint, relocate_metadata_table,
+    source_file_layout_fingerprint,
 };
 use self::public_api_hasher::{
     HashableCrateHeader, HashableCrateRoot, Hashed, NoneIfHashed, PublicApiHasher,
@@ -1377,10 +1379,11 @@ fn should_encode_local_definition(tcx: TyCtxt<'_>, def_id: LocalDefId, def_kind:
 }
 
 /// Reconstructs the exact definition and identifier locations copied from previous metadata.
-fn metadata_definition_span_fingerprint(tcx: TyCtxt<'_>) -> (usize, Fingerprint) {
+fn metadata_definition_span_fingerprint(tcx: TyCtxt<'_>) -> Option<(usize, Fingerprint)> {
     let mut count = 0;
     let mut hasher = StableHasher::new();
     let early_bodies = early::enabled(tcx).then(|| early::interface_bodies(tcx));
+    let macro_artifacts = tcx.sess.opts.unstable_opts.ohm_metadata_macro_reuse;
 
     for local_id in metadata_definitions(tcx, early_bodies.as_ref()) {
         let def_kind = tcx.def_kind(local_id);
@@ -1406,9 +1409,16 @@ fn metadata_definition_span_fingerprint(tcx: TyCtxt<'_>) -> (usize, Fingerprint)
             &mut count,
             &mut hasher,
         );
+        if macro_artifacts
+            && matches!(def_kind, DefKind::Macro(_))
+            && tcx.effective_visibilities(()).is_exported(local_id)
+            && !hash_macro_token_spans(tcx, local_id, &mut count, &mut hasher)
+        {
+            return None;
+        }
     }
 
-    (count, hasher.finish())
+    Some((count, hasher.finish()))
 }
 
 fn metadata_definitions(
@@ -2267,9 +2277,13 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                 self.encode_info_for_mod(local_id, hcx);
             }
             if let DefKind::Macro(_) = def_kind {
-                // Exported macro tokens expose definition-site positions to downstream
-                // procedural macros. Their token spans are not covered by definition spans.
-                if tcx.effective_visibilities(()).is_exported(local_id) {
+                // Downstream procedural macros can observe each exported token's exact location.
+                // Reuse requires both unchanged body text and separately validated token spans.
+                if tcx.effective_visibilities(()).is_exported(local_id)
+                    && let Some(builder) = &mut self.metadata_prefix_manifest
+                    && (!tcx.sess.opts.unstable_opts.ohm_metadata_macro_reuse
+                        || !builder.capture_macro_tokens(tcx, local_id))
+                {
                     self.metadata_prefix_manifest = None;
                 }
                 self.encode_info_for_macro(local_id, hcx);
@@ -3528,7 +3542,7 @@ fn try_reuse_metadata_prefix(
     }
 
     let (definition_span_count, definition_span_fingerprint) =
-        metadata_definition_span_fingerprint(tcx);
+        metadata_definition_span_fingerprint(tcx)?;
     if manifest.definition_span_count != definition_span_count
         || manifest.definition_span_fingerprint != definition_span_fingerprint
     {
@@ -3678,19 +3692,30 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
         return;
     }
 
-    if tcx.sess.opts.jobs.frontend.is_some() {
-        // Prefetch some queries used by metadata encoding.
-        // This is not necessary for correctness, but is only done for performance reasons.
-        // It can be removed if it turns out to cause trouble or be detrimental to performance.
-        par_join(
-            || prefetch_mir(tcx),
-            || {
-                let _ = tcx.exported_non_generic_symbols(LOCAL_CRATE);
-                let _ = tcx.exported_generic_symbols(LOCAL_CRATE);
-            },
-        );
+    let encode = || encode_fresh_metadata(tcx, path, ref_path, dep_node);
+    if let Some(threads) = tcx.sess.opts.jobs.frontend {
+        let prefetch_exports = || {
+            let _ = tcx.exported_non_generic_symbols(LOCAL_CRATE);
+            let _ = tcx.exported_generic_symbols(LOCAL_CRATE);
+        };
+        if threads.get() > 1 && tcx.sess.opts.output_types.should_codegen() {
+            // Start encoding once MIR is ready. The encoder waits for exported symbols on demand.
+            let _timer = tcx.prof.verbose_generic_activity("metadata_export_prefetch_overlap");
+            par_join(
+                || {
+                    prefetch_mir(tcx);
+                    encode();
+                },
+                prefetch_exports,
+            );
+            return;
+        }
+        par_join(|| prefetch_mir(tcx), prefetch_exports);
     }
+    encode();
+}
 
+fn encode_fresh_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>, dep_node: DepNode) {
     let mut hashes = None;
 
     // Perform metadata encoding inside a task, so the dep-graph can check if any encoded
