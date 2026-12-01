@@ -216,7 +216,7 @@ pub(super) trait MetadataEncoder<'tcx>: Sized + Default {
         ecx: &mut EncodeContext<'_, 'tcx, Self>,
         hcx: &mut impl PublicApiHashState<'h>,
         root: &HashableCrateRoot,
-    ) -> (Option<Svh>, Option<ItemPublicHashes>);
+    ) -> (Option<Svh>, PublicHashes);
 
     fn record_encoded_index(&mut self, _node: Node<'tcx>);
     fn retain_public_hash(&mut self, _node: Node<'tcx>) {}
@@ -430,8 +430,12 @@ impl<'tcx, const HASH: bool> MetadataEncoder<'tcx> for DefPathHashDefIdEncoder<'
         ecx: &mut EncodeContext<'_, 'tcx, Self>,
         hcx: &mut impl PublicApiHashState<'h>,
         root: &HashableCrateRoot,
-    ) -> (Option<Svh>, Option<ItemPublicHashes>) {
-        if HASH { public_api_hasher::crate_hashes(ecx, hcx, root) } else { (None, None) }
+    ) -> (Option<Svh>, PublicHashes) {
+        if HASH {
+            public_api_hasher::crate_hashes(ecx, hcx, root)
+        } else {
+            (None, PublicHashes::None)
+        }
     }
 
     #[inline]
@@ -499,8 +503,8 @@ impl<'tcx> MetadataEncoder<'tcx> for DefIndexDefIdEncoder {
         _ecx: &mut EncodeContext<'_, 'tcx, Self>,
         _hcx: &mut impl PublicApiHashState<'h>,
         _root: &HashableCrateRoot,
-    ) -> (Option<Svh>, Option<ItemPublicHashes>) {
-        (None, None)
+    ) -> (Option<Svh>, PublicHashes) {
+        (None, PublicHashes::None)
     }
     #[inline(always)]
     fn record_encoded_index(&mut self, _node: Node<'tcx>) {}
@@ -535,6 +539,9 @@ pub(super) struct EncodeContext<'a, 'tcx, M: MetadataEncoder<'tcx>> {
     // The order inside the `FxIndexSet` is used as on-disk
     // order of `SourceFiles`, and encoded inside `Span`s.
     required_source_files: Option<FxIndexSet<usize>>,
+    hash_declaration_text: bool,
+    // Only spans in the row currently being encoded can be omitted from its graph edges.
+    declaration_spans: FxHashSet<Span>,
     native_line_shapes: Option<FxHashMap<(StableSourceFileId, usize), Fingerprint>>,
     metadata_prefix_manifest: Option<MetadataPrefixManifestBuilder>,
     is_proc_macro: bool,
@@ -675,7 +682,9 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> SpanEncoder for EncodeContext<'a, 'tcx,
     }
 
     fn encode_span(&mut self, span: Span) {
-        self.record_encoded_index(span);
+        if !self.hash_declaration_text || !self.declaration_spans.contains(&span) {
+            self.record_encoded_index(span);
+        }
         match self.span_shorthands.entry(span) {
             Entry::Occupied(o) => {
                 // If an offset is smaller than the absolute position, we encode with the offset.
@@ -1613,6 +1622,11 @@ struct AnalyzeAttrState {
     is_doc_hidden: bool,
 }
 
+enum DeclarationHash {
+    Text(Fingerprint),
+    DocContinuation,
+}
+
 /// Returns whether an attribute needs to be recorded in metadata, that is, if it's usable and
 /// useful in downstream crates. Local-only attributes are an obvious example, but some
 /// rustdoc-specific attributes can equally be of use while documenting the current crate only.
@@ -2303,6 +2317,126 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         children.iter().filter(is_public)
     }
 
+    /// For a source-written built-in derive, a generated declaration can keep the
+    /// expansion's local identity when its enclosing item moves. The local hash
+    /// includes the macro definition, call site and expansion disambiguator.
+    /// Use it only in the terminal check's declaration fields. Spans in MIR and
+    /// macro tokens still reach the complete expansion through the regular graph.
+    fn is_source_builtin_derive(&self, id: ExpnId) -> bool {
+        use rustc_span::hygiene::{ExpnKind, MacroKind};
+
+        if !self.hash_declaration_text || id == ExpnId::root() || id.as_local().is_none() {
+            return false;
+        }
+        let data = id.expn_data();
+        if !data.call_site.ctxt().is_root() || !data.def_site.ctxt().is_root() {
+            return false;
+        }
+        match data.kind {
+            // The original item comes from the attribute. Each generated impl
+            // comes from the corresponding derive invocation within it.
+            ExpnKind::Macro(MacroKind::Attr, sym::derive) if data.parent == ExpnId::root() => {}
+            ExpnKind::Macro(MacroKind::Derive, _) => {
+                let parent = data.parent.expn_data();
+                if parent.parent != ExpnId::root()
+                    || !matches!(parent.kind, ExpnKind::Macro(MacroKind::Attr, sym::derive))
+                    || !parent.call_site.ctxt().is_root()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        let Some(def_id) = data.macro_def_id else { return false };
+        !def_id.is_local() && find_attr!(self.tcx, def_id, RustcBuiltinMacro { .. })
+    }
+
+    fn derive_context_hash(&self, ctxt: SyntaxContext) -> Option<Fingerprint> {
+        if !self.hash_declaration_text || ctxt.is_root() {
+            return None;
+        }
+        // SyntaxContext::stable_hash includes the outer mark and its transparency.
+        // A single mark is the complete context of a source-written derive.
+        let mut parent = ctxt;
+        let id = parent.remove_mark();
+        if !parent.is_root() || !self.is_source_builtin_derive(id) {
+            return None;
+        }
+        Some(self.tcx.with_stable_hashing_context(|mut hcx| {
+            let mut hash = StableHasher::new();
+            ctxt.stable_hash(&mut hcx, &mut hash);
+            hash.finish()
+        }))
+    }
+
+    /// A terminal binary check can keep its success if only the locations of ordinary
+    /// declaration tokens moved. Keep their spelling and file identity in its freshness key,
+    /// and retain the exact spans in metadata for compiler queries and diagnostics.
+    fn declaration_text(&mut self, span: Span) -> Option<Fingerprint> {
+        if !self.hash_declaration_text || span.is_dummy() {
+            return None;
+        }
+        let file = self.tcx.sess.source_map().lookup_source_file(span.lo());
+        if !file.contains(span.hi()) {
+            return None;
+        }
+        let text = file.src.as_ref()?;
+        let lo = file.relative_position(span.lo()).0 as usize;
+        let hi = file.relative_position(span.hi()).0 as usize;
+        let mut hasher = StableHasher::new();
+        file.stable_id.hash(&mut hasher);
+        text.get(lo..hi)?.hash(&mut hasher);
+        if span.from_expansion() {
+            self.derive_context_hash(span.ctxt())?.hash(&mut hasher);
+        }
+        if let Some(builder) = &mut self.metadata_prefix_manifest
+            && !builder.capture_protected_span(self.tcx, span)
+        {
+            self.metadata_prefix_manifest = None;
+        }
+        Some(hasher.finish())
+    }
+
+    /// Record a declaration location whose text replaces its coordinates in this row.
+    fn record_declaration_span(&mut self, span: Span) -> Option<Fingerprint> {
+        let text = self.declaration_text(span)?;
+        self.declaration_spans.insert(span);
+        Some(text)
+    }
+
+    /// `location` identifies a single diagnostic location in the encoded value.
+    fn encode_declaration_array<'h, T, U>(
+        &mut self,
+        def_id: DefId,
+        values: impl IntoIterator<Item = &'tcx T>,
+        mut location: impl FnMut(&mut Self, &T) -> Option<DeclarationHash>,
+        hcx: &mut impl PublicApiHashState<'h>,
+    ) -> (LazyArray<U>, Fingerprint)
+    where
+        T: Encodable<Self> + StableHash + 'tcx,
+        U: ParameterizedOverTcx<Value<'tcx> = T>,
+    {
+        let mut hasher = StableHasher::new();
+        let encoded = self.with_record_mode(RecordMode::From(def_id.into()), |this| {
+            this.lazy_array_with(values, |this, value| {
+                match location(this, value) {
+                    Some(DeclarationHash::Text(text)) => {
+                        hcx.hcx_mut().while_hashing_spans(false, |cx| {
+                            value.stable_hash(cx, &mut hasher);
+                        });
+                        text.hash(&mut hasher);
+                    }
+                    Some(DeclarationHash::DocContinuation) => {}
+                    None if hcx.enabled() => value.stable_hash(hcx.hcx_mut(), &mut hasher),
+                    None => {}
+                }
+                value.encode(this);
+                this.declaration_spans.clear();
+            })
+        });
+        (encoded, hasher.finish())
+    }
+
     fn encode_attrs<'h>(&mut self, def_id: LocalDefId, hcx: &mut impl PublicApiHashState<'h>) {
         let tcx = self.tcx;
         let mut state = AnalyzeAttrState {
@@ -2318,7 +2452,63 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         };
         let attr_iter = tcx.hir_attrs(hir_id).iter().filter(|attr| analyze_attr(*attr, &mut state));
 
-        record_array!(self.tables.attributes[def_id.to_def_id()] <- attr_iter, hcx);
+        let id = def_id.to_def_id();
+        let mut previous_line_doc = false;
+        let (attrs, digest) = self.encode_declaration_array(
+            id,
+            attr_iter,
+            |ecx, attr| {
+                let continuation = std::mem::take(&mut previous_line_doc);
+                match attr {
+                    rustc_attr_ir::Attribute::Parsed(AttributeKind::DocComment {
+                        span,
+                        kind,
+                        style,
+                        ..
+                    }) if kind.is_sugared() => {
+                        let text = ecx.record_declaration_span(*span)?;
+                        // Only the terminal hint can treat a run of /// lines as one
+                        // comment. Keep its first line, and encode every line for readers.
+                        previous_line_doc = kind.comment_kind()
+                            == rustc_ast::token::CommentKind::Line
+                            && *style == rustc_ast::AttrStyle::Outer
+                            && span.ctxt().is_root();
+                        if continuation && previous_line_doc {
+                            Some(DeclarationHash::DocContinuation)
+                        } else {
+                            Some(DeclarationHash::Text(text))
+                        }
+                    }
+                    // The built-in Clone derive can emit a hidden TrivialClone impl. The
+                    // synthesized attribute and its argument share a source location and
+                    // context but need not have the same local span parent.
+                    rustc_attr_ir::Attribute::Parsed(AttributeKind::Doc(doc))
+                        if ecx.hash_declaration_text && doc.first_span.from_expansion() =>
+                    {
+                        use rustc_span::hygiene::{ExpnKind, MacroKind};
+
+                        // The derive copies no user-written doc attributes onto the impl.
+                        // `record_declaration_span` also requires a source-written built-in.
+                        let hidden = doc.hidden?;
+                        if !matches!(tcx.def_kind(id), DefKind::Impl { .. })
+                            || !matches!(
+                                doc.first_span.ctxt().outer_expn_data().kind,
+                                ExpnKind::Macro(MacroKind::Derive, sym::Clone)
+                            )
+                            || hidden.with_parent(None) != doc.first_span.with_parent(None)
+                        {
+                            return None;
+                        }
+                        let text = ecx.record_declaration_span(doc.first_span)?;
+                        ecx.declaration_spans.insert(hidden);
+                        Some(DeclarationHash::Text(text))
+                    }
+                    _ => None,
+                }
+            },
+            hcx,
+        );
+        self.tables.attributes.set_some_hashed(id.index, attrs, (id, digest), hcx);
 
         let mut attr_flags = AttrFlags::empty();
         if state.is_doc_hidden {
@@ -2403,7 +2593,11 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         // context can also participate in hygienic name lookup through `def_ident_span`.
         let ctxt = if self.is_proc_macro { SyntaxContext::root() } else { span.ctxt() };
         self.with_record_mode(RecordMode::From(def_id.into()), |this| {
-            this.record_encoded_index(ctxt);
+            if let Some(hash) = this.derive_context_hash(ctxt) {
+                this.record_encoded_index(Node::MetadataLocation(hash));
+            } else {
+                this.record_encoded_index(ctxt);
+            }
             // Reification shims use a tracked function's definition span as an observable
             // `Location::caller()`, so this source location is not merely diagnostic.
             if hash_location {
@@ -2464,7 +2658,14 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                 self.encode_attrs(local_id, hcx);
             }
             if should_encode_expn_that_defined(def_kind) {
-                record!(self.tables.expn_that_defined[def_id] <- self.tcx.expn_that_defined(def_id), hcx);
+                let expn = self.tcx.expn_that_defined(def_id);
+                if self.is_source_builtin_derive(expn) {
+                    // This table identifies the expansion for name resolution.
+                    let key = expn.expn_hash();
+                    record!(self.tables.expn_that_defined[def_id] <- expn, hcx, key, |_| RecordMode::None);
+                } else {
+                    record!(self.tables.expn_that_defined[def_id] <- expn, hcx);
+                }
             }
             if should_encode_span(def_kind) {
                 let ident_span = tcx.def_ident_span(def_id);
@@ -2473,12 +2674,21 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                 }
                 if let Some(ident_span) = ident_span {
                     let encoded = self.encode_diagnostic_span(def_id, ident_span, false);
-                    self.tables.def_ident_span.set_some_hashed(
-                        def_id.index,
-                        encoded,
-                        (def_id, ident_span),
-                        hcx,
-                    );
+                    if let Some(text) = self.declaration_text(ident_span) {
+                        self.tables.def_ident_span.set_some_hashed(
+                            def_id.index,
+                            encoded,
+                            (def_id, text),
+                            hcx,
+                        );
+                    } else {
+                        self.tables.def_ident_span.set_some_hashed(
+                            def_id.index,
+                            encoded,
+                            (def_id, ident_span),
+                            hcx,
+                        );
+                    }
                 }
             }
             if def_kind.has_codegen_attrs() {
@@ -2505,14 +2715,46 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
             }
             if should_encode_generics(def_kind) {
                 let g = tcx.generics_of(def_id);
-                // Preserve the established producer wire and RDR fingerprint, including the
-                // current diagnostic span. Do not clone the parameter list or its reverse map.
-                let wire = g.for_metadata(g.late_bound_regions_span(tcx));
+                let location = g.late_bound_regions_span(tcx);
+                let text = location.and_then(|span| self.record_declaration_span(span));
+                let wire = g.for_metadata(location);
                 let lazy = self.with_record_mode(RecordMode::From(Node::DefId(def_id)), |ecx| {
                     ecx.lazy_encoded_as(&wire)
                 });
-                self.tables.generics_of.set_some_hashed(def_id.index, lazy, (def_id, &wire), hcx);
-                record!(self.tables.explicit_clauses_of[def_id] <- self.tcx.explicit_clauses_of(def_id), hcx);
+                self.declaration_spans.clear();
+                if let Some(text) = text {
+                    self.tables.generics_of.set_some_hashed(
+                        def_id.index,
+                        lazy,
+                        (def_id, g, text),
+                        hcx,
+                    );
+                } else {
+                    self.tables.generics_of.set_some_hashed(
+                        def_id.index,
+                        lazy,
+                        (def_id, &wire),
+                        hcx,
+                    );
+                }
+                let clauses = self.tcx.explicit_clauses_of(def_id);
+                if self.hash_declaration_text && !clauses.clauses.is_empty() {
+                    let mut hasher = StableHasher::new();
+                    clauses.parent.stable_hash(hcx.hcx_mut(), &mut hasher);
+                    for (clause, span) in clauses.clauses {
+                        clause.stable_hash(hcx.hcx_mut(), &mut hasher);
+                        if let Some(text) = self.record_declaration_span(*span) {
+                            text.hash(&mut hasher);
+                        } else {
+                            span.stable_hash(hcx.hcx_mut(), &mut hasher);
+                        }
+                    }
+                    let digest: Fingerprint = hasher.finish();
+                    record!(self.tables.explicit_clauses_of[def_id] <- clauses, hcx, digest);
+                    self.declaration_spans.clear();
+                } else {
+                    record!(self.tables.explicit_clauses_of[def_id] <- clauses, hcx);
+                }
                 let inferred_outlives = if def_kind.may_have_inferred_outlives() {
                     tcx.inferred_outlives_of(def_id)
                 } else {
@@ -2540,7 +2782,18 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
             if let DefKind::Fn | DefKind::AssocFn = def_kind {
                 let asyncness = tcx.asyncness(def_id);
                 self.tables.asyncness.set_local_hashed(def_id.expect_local(), asyncness, hcx);
-                record_array!(self.tables.fn_arg_idents[def_id] <- tcx.fn_arg_idents(def_id), hcx);
+                let (args, digest) = self.encode_declaration_array(
+                    def_id,
+                    tcx.fn_arg_idents(def_id),
+                    |ecx, arg| ecx.record_declaration_span((*arg)?.span).map(DeclarationHash::Text),
+                    hcx,
+                );
+                self.tables.fn_arg_idents.set_some_hashed(
+                    def_id.index,
+                    args,
+                    (def_id, digest),
+                    hcx,
+                );
             }
             if let Some(name) = tcx.intrinsic(def_id) {
                 record!(self.tables.intrinsic[def_id] <- name, hcx);
@@ -2549,12 +2802,34 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                 let default = self.tcx.object_lifetime_default(def_id);
                 record!(self.tables.object_lifetime_default[def_id] <- default, hcx);
             }
-            if let DefKind::Trait = def_kind {
+            if let DefKind::Trait | DefKind::TraitAlias = def_kind {
                 record!(self.tables.trait_def[def_id] <- self.tcx.trait_def(def_id), hcx);
-                record_defaulted_array!(self.tables.explicit_super_clauses_of[def_id] <-
-                    self.tcx.explicit_super_clauses_of(def_id).skip_binder(), hcx);
-                record_defaulted_array!(self.tables.explicit_implied_clauses_of[def_id] <-
-                    self.tcx.explicit_implied_clauses_of(def_id).skip_binder(), hcx);
+                let (bounds, digest) = self.encode_declaration_array(
+                    def_id,
+                    tcx.explicit_super_clauses_of(def_id).skip_binder(),
+                    |ecx, (_, span)| ecx.record_declaration_span(*span).map(DeclarationHash::Text),
+                    hcx,
+                );
+                self.tables.explicit_super_clauses_of.set_hashed(
+                    def_id.index,
+                    bounds,
+                    (def_id, digest),
+                    hcx,
+                );
+                let (bounds, digest) = self.encode_declaration_array(
+                    def_id,
+                    tcx.explicit_implied_clauses_of(def_id).skip_binder(),
+                    |ecx, (_, span)| ecx.record_declaration_span(*span).map(DeclarationHash::Text),
+                    hcx,
+                );
+                self.tables.explicit_implied_clauses_of.set_hashed(
+                    def_id.index,
+                    bounds,
+                    (def_id, digest),
+                    hcx,
+                );
+            }
+            if let DefKind::Trait = def_kind {
                 // Resolution enumerates every member when checking an impl, even
                 // when the trait itself was found through a privacy error.
                 let module_children = tcx.module_children_local(local_id).iter();
@@ -2565,13 +2840,6 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                     record_defaulted_array!(self.tables.explicit_implied_const_bounds[def_id]
                         <- self.tcx.explicit_implied_const_bounds(def_id).skip_binder(), hcx);
                 }
-            }
-            if let DefKind::TraitAlias = def_kind {
-                record!(self.tables.trait_def[def_id] <- self.tcx.trait_def(def_id), hcx);
-                record_defaulted_array!(self.tables.explicit_super_clauses_of[def_id] <-
-                    self.tcx.explicit_super_clauses_of(def_id).skip_binder(), hcx);
-                record_defaulted_array!(self.tables.explicit_implied_clauses_of[def_id] <-
-                    self.tcx.explicit_implied_clauses_of(def_id).skip_binder(), hcx);
             }
             if let DefKind::Trait | DefKind::Impl { .. } = def_kind {
                 let associated_item_def_ids = self.tcx.associated_item_def_ids(def_id);
@@ -3010,7 +3278,25 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                     record!(self.tables.trivial_const[def_id.to_def_id()] <- (val, ty), hcx);
                 } else {
                     is_trivial = false;
-                    record!(self.tables.mir_for_ctfe[def_id.to_def_id()] <- tcx.mir_for_ctfe(def_id), hcx);
+                    let body = tcx.mir_for_ctfe(def_id);
+                    // `build_adt_ctor` synthesizes one aggregate assignment followed by a
+                    // return. Both use the declaration span. The constructor makes no calls
+                    // that could observe its location during constant evaluation.
+                    if self.hash_declaration_text
+                        && matches!(tcx.def_kind(def_id), DefKind::Ctor(..))
+                        && let Some(text) = self.record_declaration_span(body.span)
+                    {
+                        let mut hasher = StableHasher::new();
+                        hcx.hcx_mut().while_hashing_spans(false, |cx| {
+                            body.stable_hash(cx, &mut hasher);
+                        });
+                        let digest: Fingerprint = hasher.finish();
+                        let id = def_id.to_def_id();
+                        record!(self.tables.mir_for_ctfe[id] <- body, hcx, (digest, text));
+                        self.declaration_spans.clear();
+                    } else {
+                        record!(self.tables.mir_for_ctfe[def_id.to_def_id()] <- body, hcx);
+                    }
                 }
 
                 // FIXME(generic_const_exprs): this feels wrong to have in `encode_mir`
@@ -3985,12 +4271,17 @@ fn try_reuse_metadata_prefix(
     if !updated_hashes.is_empty() && !dependency_hashes.can_refresh(tcx) {
         return None;
     }
-    let previous_rdr_hashes = previous_root.rdr_hashes.take()?;
-    let local_hashes_range = previous_rdr_hashes.local.encoded_range(&metadata)?;
-    let expn_hashes_range = previous_rdr_hashes.expn.encoded_range(&metadata)?;
-    if local_hashes_range.start < manifest.prefix_position
-        || expn_hashes_range.start < manifest.prefix_position
-    {
+    let is_terminal = matches!(previous_root.rdr_hashes, PublicHashes::TerminalCheck(_));
+    let table_ranges = match &previous_root.rdr_hashes {
+        PublicHashes::None => return None,
+        PublicHashes::TerminalCheck(_) => None,
+        PublicHashes::Items(items) => {
+            Some((items.local.encoded_range(&metadata)?, items.expn.encoded_range(&metadata)?))
+        }
+    };
+    if table_ranges.as_ref().is_some_and(|(local, expn)| {
+        local.start < manifest.prefix_position || expn.start < manifest.prefix_position
+    }) {
         return None;
     }
 
@@ -4034,24 +4325,21 @@ fn try_reuse_metadata_prefix(
             previous_root.denied_partial_mitigations =
                 ecx.encode_enabled_denied_partial_mitigations(&mut hcx).value;
         });
-        previous_root.rdr_hashes = Some(ItemPublicHashes {
-            local: relocate_metadata_table(
-                ecx,
-                &metadata,
-                previous_rdr_hashes.local,
-                local_hashes_range,
-            ),
-            expn: relocate_metadata_table(
-                ecx,
-                &metadata,
-                previous_rdr_hashes.expn,
-                expn_hashes_range,
-            ),
-            public_global_hash: previous_rdr_hashes.public_global_hash,
-        });
+        if let PublicHashes::Items(items) = &mut previous_root.rdr_hashes {
+            let (local, expn) = table_ranges.unwrap();
+            items.local = relocate_metadata_table(ecx, &metadata, items.local, local);
+            items.expn = relocate_metadata_table(ecx, &metadata, items.expn, expn);
+        }
         let root: LazyValue<CrateRoot> = ecx.lazy(previous_root);
         ecx.finish_crate_hash();
         let unhashed = ecx.encode_unhashed_crate_root();
+        // Terminal metadata uses its exact private hash for rustc readers. Refresh that
+        // identity even when just the source map changed and the Cargo key survived.
+        let public_hash = if is_terminal {
+            *tcx.untracked().local_crate_hash.get().unwrap()
+        } else {
+            public_hash
+        };
         (root.position.get(), unhashed.position.get(), public_hash)
     });
     temporary_file
@@ -4301,6 +4589,11 @@ fn with_encode_metadata_header<'tcx, M: MetadataEncoder<'tcx>>(
         source_file_cache,
         interpret_allocs: Default::default(),
         required_source_files,
+        hash_declaration_text: M::HASH_PUBLIC_API
+            && tcx.sess.opts.unstable_opts.ohm_terminal_check_hash
+            && tcx.sess.opts.unstable_opts.metadata_crate_hash
+            && !tcx.codegen_output_mode(()).0,
+        declaration_spans: FxHashSet::default(),
         native_line_shapes: (M::HASH_PUBLIC_API
             && tcx.sess.opts.incremental.is_some()
             && tcx.crate_types().iter().any(|ty| ty.has_metadata())
