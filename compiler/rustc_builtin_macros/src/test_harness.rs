@@ -40,6 +40,7 @@ struct TestCtxt<'a> {
     reexport_test_harness_main: Option<Symbol>,
     /// Value of a `#[test_runner]` attribute, if present.
     test_runner: Option<ast::Path>,
+    custom_test_frameworks_enabled: bool,
 }
 
 /// Traverse the crate, collecting all the test functions, eliding any
@@ -252,6 +253,7 @@ fn generate_test_harness(
         test_cases: Vec::new(),
         reexport_test_harness_main,
         test_runner,
+        custom_test_frameworks_enabled: features.custom_test_frameworks() || features.rustc_attrs(),
     };
 
     TestHarnessGenerator { cx, tests: Vec::new() }.visit_crate(krate);
@@ -293,22 +295,19 @@ fn add_main(cx: &mut TestCtxt<'_>, c: &mut ast::Crate) {
     // `sp` has def-site hygiene so should not clash with user-defined names.
     let test_ident = Ident::new(sym::test, sp);
 
-    // test::test_main_env_args(...)
+    let focused_filter = focused_test_filter(cx);
     let mut test_runner = cx.test_runner.clone().unwrap_or_else(|| {
         // Built-in runner name depends on panic strategy.
-        let runner_name = if cx.panic_strategy.unwinds() {
-            "test_main_env_args"
-        } else {
-            "test_main_env_args_abort"
+        let runner_name = match (cx.panic_strategy.unwinds(), focused_filter.is_some()) {
+            (true, false) => "test_main_env_args",
+            (true, true) => "test_main_env_args_focused",
+            (false, false) => "test_main_env_args_abort",
+            (false, true) => "test_main_env_args_abort_focused",
         };
         ecx.path(sp, vec![test_ident, Ident::from_str_and_span(runner_name, sp)])
     });
 
     test_runner.span = sp;
-
-    let test_main_path_expr = ecx.expr_path(test_runner);
-    let call_test_main = ecx.expr_call(sp, test_main_path_expr, thin_vec![mk_tests_slice(cx, sp)]);
-    let call_test_main = ecx.stmt_expr(call_test_main);
 
     // extern crate test
     let test_extern_stmt =
@@ -331,7 +330,7 @@ fn add_main(cx: &mut TestCtxt<'_>, c: &mut ast::Crate) {
         ecx.ty(sp, ast::TyKind::Tup(ThinVec::new()))
     };
 
-    let main_body = ecx.block(sp, thin_vec![call_test_main]);
+    let main_body = mk_test_main_body(cx, sp, test_runner, focused_filter);
 
     let decl = ecx.fn_decl(ThinVec::new(), ast::FnRetTy::Ty(main_ret_ty));
     let sig = ast::FnSig { decl, header: ast::FnHeader::default(), span: sp };
@@ -373,18 +372,39 @@ fn add_main(cx: &mut TestCtxt<'_>, c: &mut ast::Crate) {
     c.items.extend(cx.ext_cx.monotonic_expander().fully_expand_fragment(items).make_items());
 }
 
-/// Creates a slice containing every test like so:
-/// &[&test1, &test2]
-fn mk_tests_slice(cx: &TestCtxt<'_>, sp: Span) -> Box<ast::Expr> {
+/// Returns the explicit focus only for ordinary built-in test descriptors.
+fn focused_test_filter<'a>(cx: &'a TestCtxt<'_>) -> Option<&'a str> {
+    if cx.test_runner.is_none()
+        && cx.reexport_test_harness_main.is_none()
+        && !cx.custom_test_frameworks_enabled
+        && !cx.ext_cx.sess.instrument_coverage()
+    {
+        cx.ext_cx.sess.opts.unstable_opts.test_harness_filter.as_deref()
+    } else {
+        None
+    }
+}
+
+/// Builds the harness entry point's body, passing the selected descriptors to the runner.
+fn mk_test_main_body(
+    cx: &TestCtxt<'_>,
+    sp: Span,
+    test_runner: ast::Path,
+    filter: Option<&str>,
+) -> Box<ast::Block> {
     debug!("building test vector from {} tests", cx.test_cases.len());
     let ecx = &cx.ext_cx;
 
     let mut tests = cx.test_cases.clone();
+    if let Some(filter) = filter {
+        tests.retain(|test| test.name.as_str() == filter);
+    }
+
     // Note that this sort is load-bearing: the libtest harness uses binary search to find tests by
     // name.
     tests.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
 
-    ecx.expr_array_ref(
+    let selected_tests = ecx.expr_array_ref(
         sp,
         tests
             .iter()
@@ -392,7 +412,59 @@ fn mk_tests_slice(cx: &TestCtxt<'_>, sp: Span) -> Box<ast::Expr> {
                 ecx.expr_addr_of(test.span, ecx.expr_path(ecx.path(test.span, vec![test.ident])))
             })
             .collect(),
-    )
+    );
+
+    let mut statements = ThinVec::new();
+    if let Some(filter) = filter
+        && tests.len() != cx.test_cases.len()
+    {
+        // Keep every test live for HIR-based dead-code analysis without making its descriptor a
+        // monomorphization root. MIR simplifies this constant-false branch before code generation.
+        let unselected_tests = ecx.expr_array_ref(
+            sp,
+            cx.test_cases
+                .iter()
+                .filter(|test| test.name.as_str() != filter)
+                .map(|test| {
+                    ecx.expr_addr_of(
+                        test.span,
+                        ecx.expr_path(ecx.path(test.span, vec![test.ident])),
+                    )
+                })
+                .collect(),
+        );
+        let discard_unselected_tests = ecx.stmt_local(
+            Box::new(ast::Local {
+                id: ast::DUMMY_NODE_ID,
+                super_: None,
+                pat: Box::new(ecx.pat_wild(sp)),
+                ty: None,
+                kind: ast::LocalKind::Init(unselected_tests),
+                span: sp,
+                colon_sp: None,
+                attrs: ast::AttrVec::new(),
+                tokens: None,
+            }),
+            sp,
+        );
+        let preserve_liveness = ecx.expr_if(
+            sp,
+            ecx.expr_bool(sp, false),
+            ecx.expr_block(ecx.block(sp, thin_vec![discard_unselected_tests])),
+            None,
+        );
+        // A block around the slice argument would drop its borrowed temporaries
+        // before the runner call in edition 2024.
+        statements.push(ecx.stmt_semi(preserve_liveness));
+    }
+
+    let mut args = thin_vec![selected_tests];
+    if let Some(filter) = filter {
+        args.push(ecx.expr_str(sp, Symbol::intern(filter)));
+    }
+    let call = ecx.expr_call(sp, ecx.expr_path(test_runner), args);
+    statements.push(ecx.stmt_expr(call));
+    ecx.block(sp, statements)
 }
 
 fn get_test_name(i: &ast::Item) -> Option<Symbol> {
