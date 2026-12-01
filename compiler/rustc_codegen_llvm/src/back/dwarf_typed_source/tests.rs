@@ -83,6 +83,43 @@ fn capture_imports(files: &[DwarfSourceFile]) -> Vec<u8> {
 }
 
 #[test]
+fn local_witness_uses_the_checked_md5_for_both_versions() {
+    use std::fs;
+
+    use SourceFileHashAlgorithm::{Md5, Sha1, Sha256};
+
+    let root = rustc_fs_util::TempDirBuilder::new().tempdir_in(std::env::temp_dir()).unwrap();
+    let path = root.path().join("input.rs");
+    let previous = b"first\r\nlast\r\n";
+    let edited = b"first\r\nadded\r\nlast\r\n";
+
+    for kind in [Md5, Sha1, Sha256] {
+        let input = |bytes: &[u8]| DwarfSourceFile {
+            directory: "/virtual".into(),
+            filename: "input.rs".into(),
+            path: Some(path.clone()),
+            hash: SourceFileHash::new_in_memory(kind, bytes),
+        };
+        fs::write(&path, previous).unwrap();
+        let saved = capture_imports(&[input(previous)]);
+        fs::write(&path, edited).unwrap();
+        let (map, proof) = mapping(&saved, &[input(edited)], None).unwrap();
+        let proof: Value = serde_json::from_slice(&proof).unwrap();
+        assert_eq!(proof["map_sha256"], hex_hash(Sha256, &map));
+        let file = &proof["files"][0];
+        if matches!(kind, Md5) {
+            assert_eq!(proof["version"], 3);
+            assert_eq!(file["old"], json!({ "md5": hex_hash(Md5, previous) }));
+            assert_eq!(file["new"], json!({ "md5": hex_hash(Md5, edited) }));
+        } else {
+            assert_eq!(proof["version"], 2);
+            assert_eq!(file["old"], hashes(previous));
+            assert_eq!(file["new"], hashes(edited));
+        }
+    }
+}
+
+#[test]
 fn proposes_imported_rows_only_from_both_checked_certificates() {
     let old = [imported("dep/lib.rs", b"first\nlast\n")];
     let new = [imported("dep/lib.rs", b"first\ninserted\nlast\n")];

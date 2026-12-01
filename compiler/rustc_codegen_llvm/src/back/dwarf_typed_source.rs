@@ -221,6 +221,7 @@ pub(super) fn mapping(
     let mut witnesses = Vec::new();
     let mut seen = BTreeSet::new();
     let mut has_recorded_map = false;
+    let mut md5_only = false;
     while !sources.is_empty() {
         let directory = take(&mut sources)?;
         let filename = take(&mut sources)?;
@@ -248,7 +249,8 @@ pub(super) fn mapping(
             }
             _ => return None,
         }
-        if SourceFileHash::new_in_memory(file.hash.kind, prior) == file.hash {
+        let old_hash = SourceFileHash::new_in_memory(file.hash.kind, prior);
+        if old_hash == file.hash {
             continue;
         }
         let Some(now) = current(file) else { continue };
@@ -266,8 +268,20 @@ pub(super) fn mapping(
         maps.push(
             json!({ "directory": file.directory, "filename": file.filename, "lines": lines }),
         );
+        // Version 3 also accepts an MD5-only witness for local files. We just
+        // checked both byte strings. LLVM still rejects a mapped DIFile if
+        // its checksum is missing from the witness.
+        let (old, new) = if matches!(file.hash.kind, SourceFileHashAlgorithm::Md5) {
+            md5_only = true;
+            (
+                json!({ "md5": hex(old_hash.hash_bytes()) }),
+                json!({ "md5": hex(file.hash.hash_bytes()) }),
+            )
+        } else {
+            (hashes(prior), hashes(&now))
+        };
         witnesses.push(json!({ "directory": file.directory, "filename": file.filename,
-            "old_lines": old_lines, "new_lines": new_lines, "old": hashes(prior), "new": hashes(&now),
+            "old_lines": old_lines, "new_lines": new_lines, "old": old, "new": new,
             "ambiguous_old_lines": ambiguous }));
     }
     if maps.is_empty() {
@@ -303,7 +317,7 @@ pub(super) fn mapping(
     }
     let mapping = serde_json::to_vec(&json!({"version": 1, "files": maps})).ok()?;
     let mapping_hash = hex_hash(SourceFileHashAlgorithm::Sha256, &mapping);
-    let version = if has_recorded_map { 3 } else { 2 };
+    let version = if has_recorded_map || md5_only { 3 } else { 2 };
     let witness = serde_json::to_vec(
         &json!({"version": version, "map_sha256": mapping_hash, "files": witnesses}),
     )
