@@ -98,10 +98,10 @@
 //! Some rmeta contents are deliberately not part of the public hash, because they are only needed
 //! at link time or only for diagnostics, and including them would couple the public hash to private
 //! implementation details.
-//!  - `exported_non_generic_symbols` are only used during linking, so they live behind the private
-//!    hash ([`Unhashed`]). Exported generic symbols remain in the public hash because downstream
-//!    crates can reuse their monomorphizations; changing the available symbols must invalidate
-//!    those dependents.
+//!  - The non-generic export list is only used during linking, so it lives behind the private
+//!    hash ([`Unhashed`]). Definitions needed by a C linker are graph roots because consumers
+//!    query their metadata to construct native symbols. Exported generic symbols remain in the
+//!    public hash because downstream crates can reuse their monomorphizations.
 //!  - `def_path_hash_map` is unhashed (see above).
 //!  - `stripped_cfg_items` describes disabled items for resolution errors. Its query reads
 //!    the current metadata on demand and its entries are excluded from the reachability graph.
@@ -564,7 +564,7 @@ pub(crate) struct HashableCrateRoot {
     pub(crate) exportable_items: GraphHashed<LazyArray<DefIndex>>,
 
     // =========== used during link time ==============
-    // Only used during linking, so we can put this behind private hash.
+    // The export list is covered by the private hash.
     pub(crate) exported_non_generic_symbols:
         Unhashed<LazyArray<(ExportedSymbol<'static>, SymbolExportInfo)>>,
 
