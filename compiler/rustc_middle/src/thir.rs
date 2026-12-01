@@ -566,6 +566,10 @@ pub enum ExprKind<'tcx> {
         mutability: Mutability,
         target: Ty<'tcx>,
     },
+    /// A literal array stored in target layout, including its field offsets and byte order.
+    LiteralArray {
+        alloc_id: AllocId,
+    },
 }
 
 /// Represents the association of a field identifier and an expression.

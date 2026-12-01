@@ -334,6 +334,7 @@ impl<'p, 'tcx> MatchVisitor<'p, 'tcx> {
             RawBorrow { .. }
             | Adt { .. }
             | Array { .. }
+            | LiteralArray { .. }
             | Binary { .. }
             | Block { .. }
             | Borrow { .. }
