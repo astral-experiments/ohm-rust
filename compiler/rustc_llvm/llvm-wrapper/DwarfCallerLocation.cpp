@@ -11,6 +11,10 @@
 #include "../../../src/llvm-project/llvm/lib/Bitcode/Writer/OhmCallerLocationProof.h"
 #include "llvm-c/Core.h"
 #include "llvm/Bitcode/OhmDebugObjectSignature.h"
+#if __has_include("llvm/CodeGen/OhmDebugObjectSources.h")
+#include "llvm/CodeGen/OhmDebugObjectSources.h"
+#define OHM_DEBUG_REBASE
+#endif
 #include "llvm/DebugInfo/DWARF/OhmRuntimeLocations.h"
 #include "llvm/IR/ClosedOptimizerContext.h"
 #include "llvm/IR/Module.h"
@@ -507,6 +511,50 @@ bool canMove(const llvm::Module &M, StringRef Mapping) {
 }
 } // namespace
 
+// The last argument of a local #[track_caller] function can go unused,
+// for example in a specialization of Result::from_residual. Require every
+// use of the record to pass the same test. An external or forwarding
+// callee could still inspect the line.
+static bool deadCallerLocation(const llvm::GlobalVariable &G) {
+  if (G.hasName() || G.use_empty())
+    return false;
+  for (const llvm::Use &U : G.uses()) {
+    const llvm::Function *F = nullptr;
+    unsigned I;
+    if (!llvm::ohm_location::passedToCallee(U, F, I) || !F->hasLocalLinkage() ||
+        F->isDeclaration() || F->hasFnAttribute(llvm::Attribute::Naked) ||
+        I + 1 != F->arg_size())
+      return false;
+    const auto *Arg = F->getArg(I);
+    if (!Arg->use_empty() || Arg->isUsedByMetadata())
+      return false;
+  }
+  return true;
+}
+
+extern "C" void LLVMRustDwarfStableDeadLocations(LLVMModuleRef Ref) {
+  llvm::Module &M = *llvm::unwrap(Ref);
+  for (auto &G : M.globals()) {
+    // readRecord only accepts private immutable locations without metadata.
+    auto R = llvm::ohm_location::readRecord(G);
+    if (!R || !R->HasColumn || !deadCallerLocation(G))
+      continue;
+    // Preserve the file, column and valid, dereferenceable argument storage.
+    // Source locations in debug info still carry the actual line.
+    std::string Bytes = R->Tail->getAsString().str();
+    llvm::support::endian::write32le(Bytes.data() + 8, 1);
+    auto *Tail =
+        llvm::ConstantDataArray::getString(M.getContext(), Bytes, false);
+    auto *Init = llvm::cast<llvm::ConstantStruct>(G.getInitializer());
+    G.setInitializer(llvm::ConstantStruct::get(Init->getType(),
+                                               {Init->getOperand(0), Tail}));
+    // A detached initializer remains a user of the filename, which prevents
+    // LLVM from certifying that all users belong to the module.
+    if (Init->use_empty() && !Init->isUsedByMetadata())
+      Init->destroyConstant();
+  }
+}
+
 extern "C" bool LLVMRustDwarfTypedShape(LLVMModuleRef Ref,
                                         LLVMTargetMachineRef TM,
                                         uint64_t *Shape) {
@@ -584,6 +632,19 @@ extern "C" LLVMRustBuffer *LLVMRustDwarfTypedSnapshot(LLVMModuleRef Ref) {
   return Out.release();
 }
 
+static LLVMRustBuffer *takeObject(LLVMMemoryBufferRef Result, bool Matched) {
+  if (!Result)
+    return nullptr;
+  std::unique_ptr<LLVMOpaqueMemoryBuffer, decltype(&LLVMDisposeMemoryBuffer)>
+      Buf(Result, LLVMDisposeMemoryBuffer);
+  const size_t Size = LLVMGetBufferSize(Buf.get());
+  if (!Matched || !Size || Size > 128u << 20)
+    return nullptr;
+  auto Out = std::make_unique<LLVMRustBuffer>();
+  Out->data.assign(LLVMGetBufferStart(Buf.get()), Size);
+  return Out.release();
+}
+
 extern "C" LLVMRustBuffer *
 LLVMRustDwarfTypedMatch(LLVMModuleRef M, const char *Old, size_t N,
                         const char *Owners, size_t NOwners, const char *Map,
@@ -594,18 +655,10 @@ LLVMRustDwarfTypedMatch(LLVMModuleRef M, const char *Old, size_t N,
   Check C{llvm::unwrap(M), {Owners, NOwners}, {Map, NMap}, {Binary, NBinary}};
   int Code = ohm_bc_match_relocatable_v1(M, Old, N, Map, NMap, Proof, NProof,
                                          callback, &C);
-  if (!C.result)
-    return nullptr;
-  std::unique_ptr<LLVMOpaqueMemoryBuffer, decltype(&LLVMDisposeMemoryBuffer)>
-      Buf(C.result, LLVMDisposeMemoryBuffer);
-  const size_t OutputSize = LLVMGetBufferSize(Buf.get());
-  if (Code != 2 || C.calls != 1 || !OutputSize || OutputSize > 128u << 20)
-    return nullptr;
-  auto Out = std::make_unique<LLVMRustBuffer>();
-  Out->data.assign(LLVMGetBufferStart(Buf.get()), OutputSize);
-  return Out.release();
+  return takeObject(C.result, Code == 2 && C.calls == 1);
 }
 #else
+extern "C" void LLVMRustDwarfStableDeadLocations(LLVMModuleRef) {}
 extern "C" bool LLVMRustDwarfTypedShape(LLVMModuleRef, LLVMTargetMachineRef,
                                         uint64_t *) {
   return false;
@@ -624,6 +677,17 @@ extern "C" LLVMRustBuffer *LLVMRustDwarfTypedMatch(LLVMModuleRef, const char *,
   return nullptr;
 }
 #endif
+
+extern "C" LLVMRustBuffer *LLVMRustDwarfRebase(const char *Map, size_t NMap,
+                                               const char *Obj, size_t NObj) {
+#ifdef OHM_DEBUG_REBASE
+  LLVMMemoryBufferRef Result = nullptr;
+  int Code = ohm_debug_rebase_v1(Map, NMap, Obj, NObj, &Result, nullptr);
+  return takeObject(Result, Code == 0);
+#else
+  return nullptr;
+#endif
+}
 
 extern "C" void *LLVMRustDwarfStartEmittedNames(LLVMModuleRef m) {
 #ifdef OHM_EMITTED_GLOBALS
