@@ -1232,12 +1232,19 @@ impl CrateInfo {
 }
 
 pub(crate) fn provide(providers: &mut Providers) {
+    providers.ohm_instance_mir_has_asm = |tcx, instance| {
+        tcx.instance_mir(instance)
+            .basic_blocks
+            .iter()
+            .any(|block| matches!(block.terminator().kind, TerminatorKind::InlineAsm { .. }))
+    };
     providers.ohm_can_reuse_asm_free_cgu = |_, _| false;
     providers.ohm_untracked_relink_inputs =
         |tcx, ()| tcx.ohm_relink_inputs(()) == RelinkInputs::Rebuild;
     providers.ohm_relink_inputs = |tcx, ()| {
-        if has_untracked_relink_inputs(tcx, |kind| matches!(kind, TerminatorKind::InlineAsm { .. }))
-        {
+        if has_untracked_relink_inputs(tcx, |_, kind| {
+            matches!(kind, TerminatorKind::InlineAsm { .. })
+        }) {
             RelinkInputs::Rebuild
         } else {
             RelinkInputs::Tracked
@@ -1281,7 +1288,7 @@ pub(crate) fn provide(providers: &mut Providers) {
 /// generic function is instantiated in this codegen unit.
 pub fn has_untracked_relink_inputs<'tcx>(
     tcx: TyCtxt<'tcx>,
-    mut asm_has_untracked_inputs: impl FnMut(&TerminatorKind<'tcx>) -> bool,
+    mut asm_has_untracked_inputs: impl FnMut(Instance<'tcx>, &TerminatorKind<'tcx>) -> bool,
 ) -> bool {
     if !matches!(tcx.sess.lto(), config::Lto::No | config::Lto::ThinLocal)
         || has_custom_codegen_inputs(tcx.sess)
@@ -1307,16 +1314,16 @@ fn has_custom_codegen_inputs(sess: &Session) -> bool {
 fn cgu_has_untracked_asm<'tcx>(
     tcx: TyCtxt<'tcx>,
     cgu: &CodegenUnit<'tcx>,
-    mut asm_has_untracked_inputs: impl FnMut(&TerminatorKind<'tcx>) -> bool,
+    mut asm_has_untracked_inputs: impl FnMut(Instance<'tcx>, &TerminatorKind<'tcx>) -> bool,
 ) -> bool {
     cgu.items().keys().any(|item| match *item {
         MonoItem::GlobalAsm(..) => true,
-        MonoItem::Fn(instance) => tcx
+        MonoItem::Fn(instance) if tcx.ohm_instance_mir_has_asm(instance.def) => tcx
             .instance_mir(instance.def)
             .basic_blocks
             .iter()
-            .any(|block| asm_has_untracked_inputs(&block.terminator().kind)),
-        MonoItem::Static(_) => false,
+            .any(|block| asm_has_untracked_inputs(instance, &block.terminator().kind)),
+        MonoItem::Fn(_) | MonoItem::Static(_) => false,
     })
 }
 
@@ -1338,7 +1345,7 @@ pub fn can_reuse_asm_free_cgu(tcx: TyCtxt<'_>, name: Symbol) -> bool {
         && sess.opts.cg.profile_sample_use.is_none()
         && sess.opts.unstable_opts.sanitizer_dataflow_abilist.is_empty()
         && tcx.native_libraries(LOCAL_CRATE).is_empty()
-        && !cgu_has_untracked_asm(tcx, tcx.codegen_unit(name), |kind| {
+        && !cgu_has_untracked_asm(tcx, tcx.codegen_unit(name), |_, kind| {
             matches!(kind, TerminatorKind::InlineAsm { .. })
         })
 }
