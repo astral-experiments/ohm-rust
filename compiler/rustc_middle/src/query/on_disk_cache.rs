@@ -16,6 +16,7 @@ use rustc_hir::def_id::{
 };
 use rustc_hir::definitions::DefPathHash;
 use rustc_index::IndexVec;
+use rustc_index::bit_set::GrowableBitSet;
 use rustc_macros::{Decodable, Encodable};
 use rustc_serialize::opaque::{FileEncodeResult, FileEncoder, IntEncodedWithFixedSize, MemDecoder};
 use rustc_serialize::{Decodable, Decoder, Encodable, Encoder};
@@ -58,7 +59,7 @@ const SYMBOL_PREDEFINED: u8 = 2;
 /// of a few selected queries (like `typeck` and `mir_optimized`) and
 /// any side effects that have been emitted during a query.
 ///
-/// Unused green values can remain in their original serialized form. Each retained
+/// Green values can remain in their original serialized form. Each retained
 /// generation is a prefix of the file with its own footer and decoding context;
 /// aliases map current dependency-node indices to indices in the previous generation.
 /// Keeping absolute byte positions preserves type and symbol shorthands. After
@@ -73,6 +74,7 @@ pub struct OnDiskCache {
     generation_count: usize,
     previous_cache: Option<Box<OnDiskCache>>,
     forwarded_query_values: FxHashMap<SerializedDepNodeIndex, SerializedDepNodeIndex>,
+    loaded_query_values: Lock<GrowableBitSet<SerializedDepNodeIndex>>,
     pending_query_values: Lock<Vec<(SerializedDepNodeIndex, SerializedDepNodeIndex)>>,
 
     file_index_to_stable_id: FxHashMap<SourceFileIndex, EncodedSourceFileId>,
@@ -135,7 +137,7 @@ struct Footer {
     foreign_expn_data: UnhashMap<ExpnHash, u32>,
 }
 
-/// Serialized values retained without loading them into the current query cache.
+/// Serialized values retained in their original decoding context.
 pub struct QueryCachePromotion {
     data: Arc<Mmap>,
     data_len: usize,
@@ -270,6 +272,7 @@ impl OnDiskCache {
             generation_count,
             previous_cache,
             forwarded_query_values: footer.forwarded_query_values.into_iter().collect(),
+            loaded_query_values: Default::default(),
             pending_query_values: Default::default(),
             file_index_to_stable_id: footer.file_index_to_stable_id,
             file_index_to_file: Default::default(),
@@ -292,6 +295,7 @@ impl OnDiskCache {
             generation_count: 0,
             previous_cache: None,
             forwarded_query_values: Default::default(),
+            loaded_query_values: Default::default(),
             pending_query_values: Default::default(),
             file_index_to_stable_id: Default::default(),
             file_index_to_file: Default::default(),
@@ -314,7 +318,7 @@ impl OnDiskCache {
         }
     }
 
-    /// Retains an eligible, green query without decoding its unused value.
+    /// Retains an eligible, green query in its original serialized form.
     pub fn try_forward_query_value(
         &self,
         previous_index: SerializedDepNodeIndex,
@@ -401,6 +405,20 @@ impl OnDiskCache {
                 (file_to_file_index, file_index_to_stable_id)
             };
 
+            let mut forwarded_queries = GrowableBitSet::with_capacity(
+                forwarded_query_values.last().map_or(0, |(index, _)| index.as_usize() + 1),
+            );
+            if let Some(cache) = &tcx.query_system.on_disk_cache {
+                let loaded = cache.loaded_query_values.lock();
+                for &(index, previous) in &forwarded_query_values {
+                    // A recomputed query can be green even when its diagnostic spans changed.
+                    // Only skip encoding a live value if we actually decoded its previous bytes.
+                    if loaded.contains(previous) {
+                        forwarded_queries.insert(index);
+                    }
+                }
+            }
+
             let mut encoder = CacheEncoder {
                 tcx,
                 encoder,
@@ -412,6 +430,7 @@ impl OnDiskCache {
                 hygiene_context: Default::default(),
                 symbol_index_table: Default::default(),
                 query_values_index: Default::default(),
+                forwarded_queries,
                 side_effects_index: Default::default(),
             };
 
@@ -551,10 +570,16 @@ impl OnDiskCache {
     where
         T: for<'a> Decodable<CacheDecoder<'a, 'tcx>>,
     {
-        self.load_indexed(tcx, dep_node_index, &self.query_values_index).or_else(|| {
-            let previous_index = *self.forwarded_query_values.get(&dep_node_index)?;
-            self.previous_cache.as_ref()?.try_load_query_value(tcx, previous_index)
-        })
+        let mut cache = self;
+        let mut index = dep_node_index;
+        loop {
+            if let Some(value) = cache.load_indexed(tcx, index, &cache.query_values_index) {
+                self.loaded_query_values.lock().insert(dep_node_index);
+                return Some(value);
+            }
+            index = *cache.forwarded_query_values.get(&index)?;
+            cache = cache.previous_cache.as_deref()?;
+        }
     }
 
     fn load_indexed<'tcx, T>(
@@ -961,6 +986,7 @@ pub struct CacheEncoder<'tcx> {
     symbol_index_table: FxHashMap<u32, usize>,
 
     query_values_index: Vec<(SerializedDepNodeIndex, AbsoluteBytePos)>,
+    forwarded_queries: GrowableBitSet<SerializedDepNodeIndex>,
     side_effects_index: Vec<(SerializedDepNodeIndex, AbsoluteBytePos)>,
 }
 
@@ -994,6 +1020,9 @@ impl<'tcx> CacheEncoder<'tcx> {
 
     pub fn encode_query_value<V: Encodable<Self>>(&mut self, index: DepNodeIndex, value: &V) {
         let index = SerializedDepNodeIndex::from_curr_for_serialization(index);
+        if self.forwarded_queries.contains(index) {
+            return;
+        }
 
         self.query_values_index.push((index, AbsoluteBytePos::new(self.position())));
         self.encode_tagged(index, value);
