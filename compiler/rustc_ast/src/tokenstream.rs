@@ -698,12 +698,19 @@ impl TokenStream {
     /// construction within the compiler just build a `Vec<TokenTree>` with
     /// normal `Vec` operations and then do `TokenStream::new`.
     pub fn push_tree_with_gluing(&mut self, tt: TokenTree) {
-        let vec_mut = Arc::make_mut(&mut self.0);
+        self.append_with_gluing(0)(tt);
+    }
 
-        if Self::try_glue_to_last(vec_mut, &tt) {
-            // nothing else to do
-        } else {
-            vec_mut.push(tt);
+    /// Append token trees from a proc macro, gluing each to the preceding
+    /// token if possible. Obtain exclusive access once for the whole batch.
+    #[inline]
+    pub fn append_with_gluing(&mut self, additional: usize) -> impl FnMut(TokenTree) + '_ {
+        let vec = Arc::make_mut(&mut self.0);
+        vec.reserve(additional);
+        move |tt| {
+            if !Self::try_glue_to_last(vec, &tt) {
+                vec.push(tt);
+            }
         }
     }
 

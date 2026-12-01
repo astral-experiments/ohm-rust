@@ -49,7 +49,45 @@ pub fn tt_to_string(tt: &TokenTree) -> String {
 }
 
 pub fn tts_to_string(tokens: &TokenStream) -> String {
-    State::new().tts_to_string(tokens)
+    short_path_to_string(tokens).unwrap_or_else(|| State::new().tts_to_string(tokens))
+}
+
+/// Format simple paths in a single allocation. With alternating identifiers and
+/// path separators, only `Alone` spacing inserts a break. Stay within the
+/// printer's margin so those breaks are always spaces.
+fn short_path_to_string(tokens: &TokenStream) -> Option<String> {
+    use rustc_ast::token::IdentKind;
+    use rustc_ast::tokenstream::Spacing;
+
+    let margin = crate::pp::MARGIN as usize;
+    if tokens.len() > margin {
+        return None;
+    }
+    let mut output = String::new();
+    let mut space = false;
+    // Even-length paths begin with `::`.
+    let mut ident = tokens.len() % 2 == 1;
+    for tree in tokens.iter() {
+        let TokenTree::Token(token, spacing) = tree else { return None };
+        let word = match &token.kind {
+            TokenKind::Ident(name, IdentKind::Normal) if ident => name.as_str(),
+            TokenKind::PathSep if !ident => "::",
+            _ => return None,
+        };
+        if output.len() + usize::from(space) + word.len() > margin {
+            return None;
+        }
+        if output.is_empty() && tokens.len() > 1 {
+            output.reserve(margin);
+        }
+        if space {
+            output.push(' ');
+        }
+        output.push_str(word);
+        ident = !ident;
+        space = *spacing == Spacing::Alone;
+    }
+    Some(output)
 }
 
 pub fn item_to_string(i: &ast::Item) -> String {

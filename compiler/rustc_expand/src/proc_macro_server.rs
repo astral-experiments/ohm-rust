@@ -19,7 +19,6 @@ use rustc_session::Session;
 use rustc_session::parse::ParseSess;
 use rustc_span::def_id::CrateNum;
 use rustc_span::{BytePos, ExpnData, Pos, Span, Symbol, sym};
-use smallvec::{SmallVec, smallvec};
 
 use crate::base::ExtCtxt;
 use crate::proc_macro::{invalidate_cached_expansion, proc_macro_source_code};
@@ -162,6 +161,12 @@ impl FromInternal<TokenStream> for Vec<TokenTree<TokenStream, Span, Symbol>> {
             // before that get `joint = true`.
             let mut op = |s: &str| {
                 assert!(s.is_ascii());
+                if let [ch] = *s.as_bytes() {
+                    // Reading the span still tracks its parent for incremental compilation.
+                    let _ = span.data();
+                    trees.push(TokenTree::Punct(Punct { ch, joint, span }));
+                    return;
+                }
                 trees.extend(s.bytes().enumerate().map(|(i, ch)| {
                     let is_final = i == s.len() - 1;
                     // Split the token span into single chars. Unless the span
@@ -271,14 +276,25 @@ impl FromInternal<TokenStream> for Vec<TokenTree<TokenStream, Span, Symbol>> {
                     }));
                 }
                 tk::DocComment(_, attr_style, data) => {
-                    let mut escaped = String::new();
-                    for ch in data.as_str().chars() {
-                        escaped.extend(ch.escape_debug());
-                    }
+                    let text = data.as_str();
+                    // Reuse the symbol for printable ASCII which escape_debug
+                    // would copy unchanged.
+                    let escaped = if text
+                        .bytes()
+                        .all(|b| (b' '..=b'~').contains(&b) && !matches!(b, b'"' | b'\'' | b'\\'))
+                    {
+                        data
+                    } else {
+                        let mut escaped = String::with_capacity(text.len());
+                        for ch in text.chars() {
+                            escaped.extend(ch.escape_debug());
+                        }
+                        Symbol::intern(&escaped)
+                    };
                     let stream = [
                         tk::Ident(sym::doc, tk::IdentKind::Normal),
                         tk::Eq,
-                        tk::TokenKind::lit(tk::Str, Symbol::intern(&escaped), None),
+                        tk::TokenKind::lit(tk::Str, escaped, None),
                     ]
                     .into_iter()
                     .map(|kind| tokenstream::TokenTree::token_alone(kind, span))
@@ -309,100 +325,96 @@ impl FromInternal<TokenStream> for Vec<TokenTree<TokenStream, Span, Symbol>> {
     }
 }
 
-// We use a `SmallVec` because the output size is always one or two `TokenTree`s.
-impl ToInternal<SmallVec<[tokenstream::TokenTree; 2]>>
-    for (TokenTree<TokenStream, Span, Symbol>, &mut Rustc<'_, '_>)
-{
-    fn to_internal(self) -> SmallVec<[tokenstream::TokenTree; 2]> {
-        // The code below is conservative, using `token_alone`/`Spacing::Alone`
-        // in most places. It's hard in general to do better when working at
-        // the token level. When the resulting code is pretty-printed by
-        // `print_tts` the `space_between` function helps avoid a lot of
-        // unnecessary whitespace, so the results aren't too bad.
-        let (tree, rustc) = self;
-        match tree {
-            TokenTree::Punct(Punct { ch, joint, span }) => {
-                let kind = match ch {
-                    b'=' => tk::Eq,
-                    b'<' => tk::Lt,
-                    b'>' => tk::Gt,
-                    b'!' => tk::Bang,
-                    b'~' => tk::Tilde,
-                    b'+' => tk::Plus,
-                    b'-' => tk::Minus,
-                    b'*' => tk::Star,
-                    b'/' => tk::Slash,
-                    b'%' => tk::Percent,
-                    b'^' => tk::Caret,
-                    b'&' => tk::And,
-                    b'|' => tk::Or,
-                    b'@' => tk::At,
-                    b'.' => tk::Dot,
-                    b',' => tk::Comma,
-                    b';' => tk::Semi,
-                    b':' => tk::Colon,
-                    b'#' => tk::Pound,
-                    b'$' => tk::Dollar,
-                    b'?' => tk::Question,
-                    b'\'' => tk::SingleQuote,
-                    _ => unreachable!(),
-                };
-                // We never produce `tk::Spacing::JointHidden` here, which
-                // means the pretty-printing of code produced by proc macros is
-                // ugly, with lots of whitespace between tokens. This is
-                // unavoidable because `proc_macro::Spacing` only applies to
-                // `Punct` token trees.
-                smallvec![if joint {
-                    tokenstream::TokenTree::token_joint(kind, span)
-                } else {
-                    tokenstream::TokenTree::token_alone(kind, span)
-                }]
-            }
-            TokenTree::Group(Group { delimiter, stream, span: DelimSpan { open, close, .. } }) => {
-                smallvec![tokenstream::TokenTree::Delimited(
-                    tokenstream::DelimSpan { open, close },
-                    DelimSpacing::new(Spacing::Alone, Spacing::Alone),
-                    delimiter.to_internal(),
-                    stream.unwrap_or_default(),
-                )]
-            }
-            TokenTree::Ident(self::Ident { sym, is_raw, span }) => {
-                rustc.psess().symbol_gallery.insert(sym, span);
-                let kind = if is_raw { tk::IdentKind::Raw } else { tk::IdentKind::Normal };
-                smallvec![tokenstream::TokenTree::token_alone(tk::Ident(sym, kind), span)]
-            }
-            TokenTree::Literal(self::Literal {
-                kind: self::LitKind::Integer,
-                symbol,
-                suffix,
-                span,
-            }) if let Some(symbol) = symbol.as_str().strip_prefix('-') => {
-                let symbol = Symbol::intern(symbol);
-                let integer = tk::TokenKind::lit(tk::Integer, symbol, suffix);
-                let a = tokenstream::TokenTree::token_joint_hidden(tk::Minus, span);
-                let b = tokenstream::TokenTree::token_alone(integer, span);
-                smallvec![a, b]
-            }
-            TokenTree::Literal(self::Literal {
-                kind: self::LitKind::Float,
-                symbol,
-                suffix,
-                span,
-            }) if let Some(symbol) = symbol.as_str().strip_prefix('-') => {
-                let symbol = Symbol::intern(symbol);
-                let float = tk::TokenKind::lit(tk::Float, symbol, suffix);
-                let a = tokenstream::TokenTree::token_joint_hidden(tk::Minus, span);
-                let b = tokenstream::TokenTree::token_alone(float, span);
-                smallvec![a, b]
-            }
-            TokenTree::Literal(self::Literal { kind, symbol, suffix, span }) => {
-                smallvec![tokenstream::TokenTree::token_alone(
-                    tk::TokenKind::lit(kind.to_internal(), symbol, suffix),
-                    span,
-                )]
+/// Convert one proc-macro token tree. Negative numeric literals yield two tokens.
+#[inline]
+fn push_internal_tree(
+    tree: TokenTree<TokenStream, Span, Symbol>,
+    rustc: &mut Rustc<'_, '_>,
+    push: &mut impl FnMut(tokenstream::TokenTree),
+) {
+    // The code below is conservative, using `token_alone`/`Spacing::Alone`
+    // in most places. It's hard in general to do better when working at
+    // the token level. When the resulting code is pretty-printed by
+    // `print_tts` the `space_between` function helps avoid a lot of
+    // unnecessary whitespace, so the results aren't too bad.
+    let tt = match tree {
+        TokenTree::Punct(Punct { ch, joint, span }) => {
+            let kind = match ch {
+                b'=' => tk::Eq,
+                b'<' => tk::Lt,
+                b'>' => tk::Gt,
+                b'!' => tk::Bang,
+                b'~' => tk::Tilde,
+                b'+' => tk::Plus,
+                b'-' => tk::Minus,
+                b'*' => tk::Star,
+                b'/' => tk::Slash,
+                b'%' => tk::Percent,
+                b'^' => tk::Caret,
+                b'&' => tk::And,
+                b'|' => tk::Or,
+                b'@' => tk::At,
+                b'.' => tk::Dot,
+                b',' => tk::Comma,
+                b';' => tk::Semi,
+                b':' => tk::Colon,
+                b'#' => tk::Pound,
+                b'$' => tk::Dollar,
+                b'?' => tk::Question,
+                b'\'' => tk::SingleQuote,
+                _ => unreachable!(),
+            };
+            // We never produce `tk::Spacing::JointHidden` here, which
+            // means the pretty-printing of code produced by proc macros is
+            // ugly, with lots of whitespace between tokens. This is
+            // unavoidable because `proc_macro::Spacing` only applies to
+            // `Punct` token trees.
+            if joint {
+                tokenstream::TokenTree::token_joint(kind, span)
+            } else {
+                tokenstream::TokenTree::token_alone(kind, span)
             }
         }
-    }
+        TokenTree::Group(Group { delimiter, stream, span: DelimSpan { open, close, .. } }) => {
+            tokenstream::TokenTree::Delimited(
+                tokenstream::DelimSpan { open, close },
+                DelimSpacing::new(Spacing::Alone, Spacing::Alone),
+                delimiter.to_internal(),
+                stream.unwrap_or_default(),
+            )
+        }
+        TokenTree::Ident(self::Ident { sym, is_raw, span }) => {
+            rustc.psess().symbol_gallery.insert(sym, span);
+            let kind = if is_raw { tk::IdentKind::Raw } else { tk::IdentKind::Normal };
+            tokenstream::TokenTree::token_alone(tk::Ident(sym, kind), span)
+        }
+        TokenTree::Literal(self::Literal {
+            kind: self::LitKind::Integer,
+            symbol,
+            suffix,
+            span,
+        }) if let Some(symbol) = symbol.as_str().strip_prefix('-') => {
+            let symbol = Symbol::intern(symbol);
+            let integer = tk::TokenKind::lit(tk::Integer, symbol, suffix);
+            push(tokenstream::TokenTree::token_joint_hidden(tk::Minus, span));
+            tokenstream::TokenTree::token_alone(integer, span)
+        }
+        TokenTree::Literal(self::Literal { kind: self::LitKind::Float, symbol, suffix, span })
+            if let Some(symbol) = symbol.as_str().strip_prefix('-') =>
+        {
+            let symbol = Symbol::intern(symbol);
+            let float = tk::TokenKind::lit(tk::Float, symbol, suffix);
+            push(tokenstream::TokenTree::token_joint_hidden(tk::Minus, span));
+            tokenstream::TokenTree::token_alone(float, span)
+        }
+        TokenTree::Literal(self::Literal { kind, symbol, suffix, span }) => {
+            tokenstream::TokenTree::token_alone(
+                tk::TokenKind::lit(kind.to_internal(), symbol, suffix),
+                span,
+            )
+        }
+    };
+    push(tt);
 }
 
 impl ToInternal<rustc_errors::Level> for Level {
@@ -676,7 +688,9 @@ impl server::Server for Rustc<'_, '_> {
         &mut self,
         tree: TokenTree<Self::TokenStream, Self::Span, Self::Symbol>,
     ) -> Self::TokenStream {
-        Self::TokenStream::new((tree, &mut *self).to_internal().into_iter().collect::<Vec<_>>())
+        let mut tokens = Vec::with_capacity(1);
+        push_internal_tree(tree, self, &mut |tt| tokens.push(tt));
+        Self::TokenStream::new(tokens)
     }
 
     fn ts_concat_trees(
@@ -684,10 +698,19 @@ impl server::Server for Rustc<'_, '_> {
         base: Option<Self::TokenStream>,
         trees: Vec<TokenTree<Self::TokenStream, Self::Span, Self::Symbol>>,
     ) -> Self::TokenStream {
+        self.ts_concat_tree_iter(base, trees.into_iter())
+    }
+
+    fn ts_concat_tree_iter(
+        &mut self,
+        base: Option<Self::TokenStream>,
+        trees: impl ExactSizeIterator<Item = TokenTree<Self::TokenStream, Self::Span, Self::Symbol>>,
+    ) -> Self::TokenStream {
         let mut stream = base.unwrap_or_default();
-        for tree in trees {
-            for tt in (tree, &mut *self).to_internal() {
-                stream.push_tree_with_gluing(tt);
+        if trees.len() != 0 {
+            let mut push = stream.append_with_gluing(trees.len());
+            for tree in trees {
+                push_internal_tree(tree, self, &mut push);
             }
         }
         stream

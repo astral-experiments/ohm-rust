@@ -202,7 +202,7 @@ enum PrintFrame {
 const SIZE_INFINITY: isize = 0xffff;
 
 /// Target line width.
-const MARGIN: isize = 78;
+pub(crate) const MARGIN: isize = 78;
 /// Every line is allowed at least this much space, even if highly indented.
 const MIN_SPACE: isize = 60;
 
