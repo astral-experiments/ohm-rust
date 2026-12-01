@@ -95,13 +95,16 @@
 use std::cmp;
 use std::collections::hash_map::Entry;
 use std::fs::{self, File};
+use std::hash::Hash;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::{InlineAttr, Linkage};
 use rustc_data_structures::either::Either;
+use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
+use rustc_data_structures::stable_hash::{StableHasher, ToStableHashKey};
 use rustc_data_structures::sync::par_join;
 use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_hir::def::DefKind;
@@ -193,6 +196,16 @@ where
             names += &format!("- {}\n", cgu.name());
         }
         bug!("unsorted CGUs:\n{names}");
+    }
+
+    if tcx.sess.opts.unstable_opts.ohm_incremental_mono_partitions {
+        // Inlined-item discovery follows the collector's diagnostic order, but the partition's
+        // structural result must not change when identical call-graph edges are reordered.
+        tcx.with_stable_hashing_context(|mut hcx| {
+            for cgu in &mut codegen_units {
+                cgu.items_mut().sort_by_cached_key(|item, _| item.to_stable_hash_key(&mut hcx));
+            }
+        });
     }
 
     codegen_units
@@ -342,6 +355,35 @@ fn merge_codegen_units<'tcx>(
     // then at least one of the biggest N will have to grow. codegen_units[N-1]
     // is the smallest of those, and so has the most room to grow.
     let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
+    if cx.tcx.sess.opts.incremental.is_some()
+        && cx.tcx.sess.opts.unstable_opts.ohm_stable_cgu_merging
+        && codegen_units.len() > max_codegen_units
+    {
+        // Size-based merging can reshuffle every bucket when one function grows. Assign each
+        // source-level module independently so edits cannot move unrelated modules between CGUs.
+        let mut buckets: Vec<Option<CodegenUnit<'tcx>>> =
+            std::iter::repeat_with(|| None).take(max_codegen_units).collect();
+
+        for mut source in std::mem::take(codegen_units) {
+            let mut hasher = StableHasher::new();
+            source.name().as_str().hash(&mut hasher);
+            let hash: Fingerprint = hasher.finish();
+            let bucket = (hash.to_smaller_hash().as_u64() % max_codegen_units as u64) as usize;
+
+            if let Some(destination) = &mut buckets[bucket] {
+                destination.items_mut().append(source.items_mut());
+                destination.compute_size_estimate();
+
+                let mut consumed_names = cgu_contents.remove(&source.name()).unwrap();
+                cgu_contents.get_mut(&destination.name()).unwrap().append(&mut consumed_names);
+            } else {
+                buckets[bucket] = Some(source);
+            }
+        }
+
+        codegen_units.extend(buckets.into_iter().flatten());
+    }
+
     while codegen_units.len() > max_codegen_units {
         // Sort small CGUs to the back.
         codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
@@ -661,11 +703,44 @@ fn characteristic_def_id_of_mono_item<'tcx>(
                 | ty::InstanceKind::Shim(ty::ShimKind::AsyncDropGlueCtor(..)) => return None,
             };
 
+            let assoc_parent = tcx.assoc_parent(def_id);
+            if let Some((impl_def_id, DefKind::Impl { of_trait: true })) = assoc_parent
+                && tcx.sess.opts.incremental.is_some()
+                && tcx.is_lang_item(tcx.impl_trait_id(impl_def_id), LangItem::Drop)
+            {
+                // Put `Drop::drop` into the same cgu as `drop_glue`, since drop glue is its only
+                // caller. This also applies to upstream generic destructors with local arguments.
+                return None;
+            }
+
+            if tcx.sess.opts.unstable_opts.ohm_caller_local_cgus
+                && tcx.sess.opts.incremental.is_some()
+                && !def_id.is_local()
+                && mono_item.is_generic_fn()
+                && let Some(local_def_id) =
+                    instance.args.iter().flat_map(|argument| argument.walk()).find_map(|argument| {
+                        let ty::GenericArgKind::Type(ty) = argument.kind() else {
+                            return None;
+                        };
+                        let local_def_id = match *ty.kind() {
+                            ty::FnDef(def_id, _)
+                            | ty::Closure(def_id, _)
+                            | ty::CoroutineClosure(def_id, _)
+                            | ty::Coroutine(def_id, _)
+                            | ty::CoroutineWitness(def_id, _) => def_id,
+                            _ => return None,
+                        };
+                        local_def_id.is_local().then_some(local_def_id)
+                    })
+            {
+                // Specializations containing a local callable change with that callable, not
+                // with unrelated instantiations from the upstream generic's defining module.
+                return Some(local_def_id);
+            }
+
             // If this is a method, we want to put it into the same module as
             // its self-type. If the self-type does not provide a characteristic
             // DefId, we use the location of the impl after all.
-
-            let assoc_parent = tcx.assoc_parent(def_id);
 
             if let Some((_, DefKind::Trait)) = assoc_parent {
                 let self_ty = instance.args.type_at(0);
@@ -673,16 +748,7 @@ fn characteristic_def_id_of_mono_item<'tcx>(
                 return characteristic_def_id_of_type(self_ty).or(Some(def_id));
             }
 
-            if let Some((impl_def_id, DefKind::Impl { of_trait })) = assoc_parent {
-                if of_trait
-                    && tcx.sess.opts.incremental.is_some()
-                    && tcx.is_lang_item(tcx.impl_trait_id(impl_def_id), LangItem::Drop)
-                {
-                    // Put `Drop::drop` into the same cgu as `drop_glue`
-                    // since `drop_glue` is the only thing that can call it.
-                    return None;
-                }
-
+            if let Some((impl_def_id, DefKind::Impl { .. })) = assoc_parent {
                 // This is a method within an impl, find out what the self-type is:
                 let impl_self_ty = tcx.instantiate_and_normalize_erasing_regions(
                     instance.args,
@@ -1344,7 +1410,8 @@ fn dump_mono_items_stats<'tcx>(
 pub(crate) fn provide(providers: &mut Providers) {
     providers.queries.collect_and_partition_mono_items = |tcx, ()| {
         let partitions = if tcx.dep_graph.is_fully_enabled()
-            && tcx.sess.opts.unstable_opts.public_api_hash
+            && (tcx.sess.opts.unstable_opts.public_api_hash
+                || tcx.sess.opts.unstable_opts.ohm_incremental_mono_partitions)
             && !tcx.sess.opts.unstable_opts.print_mono_items
             && !tcx.sess.opts.unstable_opts.dump_mono_stats.enabled()
             && !tcx.sess.opts.unstable_opts.profile_closures
