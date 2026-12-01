@@ -61,6 +61,10 @@ macro_rules! declare_hooks {
 }
 
 declare_hooks! {
+    /// Create a leaf function's node index on its first interior lookup.
+    hook build_hir_node_index(owner: &'tcx rustc_hir::OwnerNodes<'tcx>)
+        -> rustc_index::IndexVec<rustc_hir::ItemLocalId, rustc_hir::ParentedNode<'tcx>>;
+
     /// Tries to destructure an `mir::Const` ADT or array into its variant index
     /// and its field values. This should only be used for pretty printing.
     hook try_destructure_mir_constant_for_user_output(val: mir::ConstValue, ty: Ty<'tcx>) -> Option<mir::DestructuredConstant<'tcx>>;

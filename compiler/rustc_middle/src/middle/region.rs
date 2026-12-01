@@ -258,7 +258,7 @@ impl ScopeTree {
     /// that case sparse.
     pub fn new(tcx: TyCtxt<'_>, owner: HirId) -> Self {
         let node_parents = if owner.is_owner() {
-            IndexVec::from_elem_n(None, tcx.hir_owner_nodes(owner.owner).nodes.len())
+            IndexVec::from_elem_n(None, tcx.hir_owner_nodes(owner.owner).num_nodes)
         } else {
             IndexVec::new()
         };

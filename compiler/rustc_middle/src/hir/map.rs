@@ -16,6 +16,7 @@ use rustc_hir::definitions::{DefKey, DefPath, DefPathHash};
 use rustc_hir::intravisit::Visitor;
 use rustc_hir::lints::DelayedLints;
 use rustc_hir::*;
+use rustc_index::IndexVec;
 use rustc_span::def_id::{CRATE_MOD_ID, StableCrateId};
 use rustc_span::{ErrorGuaranteed, Ident, Span, Symbol, bug, kw, span_bug, with_metavar_spans};
 use rustc_structures::CrateType;
@@ -31,9 +32,9 @@ use crate::ty::{self, TyCtxt};
 struct ParentHirIterator<'tcx> {
     current_id: HirId,
     tcx: TyCtxt<'tcx>,
-    // Cache the current value of `hir_owner_nodes` to avoid repeatedly calling the same query for
-    // the same owner, which will uselessly record many times the same query dependency.
-    current_owner_nodes: Option<&'tcx OwnerNodes<'tcx>>,
+    // Walk the current owner's parent links without recording the same query
+    // dependency at every step.
+    current_owner_nodes: Option<&'tcx IndexVec<ItemLocalId, ParentedNode<'tcx>>>,
 }
 
 impl<'tcx> ParentHirIterator<'tcx> {
@@ -58,8 +59,8 @@ impl<'tcx> Iterator for ParentHirIterator<'tcx> {
             self.tcx.hir_owner_parent(owner)
         } else {
             let owner_nodes =
-                self.current_owner_nodes.get_or_insert_with(|| self.tcx.hir_owner_nodes(owner));
-            let parent_local_id = owner_nodes.nodes[local_id].parent;
+                self.current_owner_nodes.get_or_insert_with(|| self.tcx.hir_node_index(owner));
+            let parent_local_id = owner_nodes[local_id].parent;
             // HIR indexing should have checked that.
             debug_assert_ne!(parent_local_id, local_id);
             HirId { owner, local_id: parent_local_id }
@@ -147,6 +148,22 @@ impl<'tcx> TyCtxt<'tcx> {
         self.expect_hir_owner_nodes(owner_id.def_id)
     }
 
+    /// Return the parent's local ID and the node for each ID in this owner.
+    #[inline]
+    pub fn hir_node_index(self, owner: OwnerId) -> &'tcx IndexVec<ItemLocalId, ParentedNode<'tcx>> {
+        let nodes = self.hir_owner_nodes(owner);
+        self.ensure_hir_node_index(nodes)
+    }
+
+    /// Publish the complete table once, even when multiple queries enter the same body.
+    #[inline]
+    fn ensure_hir_node_index(
+        self,
+        nodes: &'tcx OwnerNodes<'tcx>,
+    ) -> &'tcx IndexVec<ItemLocalId, ParentedNode<'tcx>> {
+        nodes.nodes.get_or_init(|| self.build_hir_node_index(nodes))
+    }
+
     #[inline]
     fn opt_hir_owner_node(self, def_id: LocalDefId) -> Option<OwnerNode<'tcx>> {
         self.opt_hir_owner_nodes(def_id).map(|nodes| nodes.node())
@@ -164,7 +181,21 @@ impl<'tcx> TyCtxt<'tcx> {
 
     /// Retrieves the `hir::Node` corresponding to `id`.
     pub fn hir_node(self, id: HirId) -> Node<'tcx> {
-        self.hir_owner_nodes(id.owner).nodes[id.local_id].node
+        let owner = self.hir_owner_nodes(id.owner);
+        if id.is_owner() {
+            return owner.node().into();
+        }
+        if let Some(nodes) = owner.nodes.get() {
+            return nodes[id.local_id].node;
+        }
+        // Metadata needs the names of generic parameters, including elided
+        // lifetimes. Those nodes are already in the function declaration.
+        if let Some(generics) = owner.node().generics()
+            && let Some(param) = generics.params.iter().find(|p| p.hir_id == id)
+        {
+            return Node::GenericParam(param);
+        }
+        self.ensure_hir_node_index(owner)[id.local_id].node
     }
 
     /// Retrieves the `hir::Node` corresponding to `id`.
@@ -182,7 +213,15 @@ impl<'tcx> TyCtxt<'tcx> {
         if local_id == ItemLocalId::ZERO {
             self.hir_owner_parent(owner)
         } else {
-            let parent_local_id = self.hir_owner_nodes(owner).nodes[local_id].parent;
+            let nodes = self.hir_owner_nodes(owner);
+            let parent_local_id = if let Some(index) = nodes.nodes.get() {
+                index[local_id].parent
+            } else if nodes.node().body_id() == Some(BodyId { hir_id }) {
+                // The expression that makes up the function body is a direct child.
+                ItemLocalId::ZERO
+            } else {
+                self.ensure_hir_node_index(nodes)[local_id].parent
+            };
             // HIR indexing should have checked that.
             debug_assert_ne!(parent_local_id, local_id);
             HirId { owner, local_id: parent_local_id }
@@ -317,7 +356,7 @@ impl<'tcx> TyCtxt<'tcx> {
         }
         let owner = body.hir_id.owner;
         let nodes = self.hir_owner_nodes(owner);
-        if nodes.nodes.len() < 32 || self.hir_body_owner_def_id(body) != owner.def_id {
+        if nodes.num_nodes < 32 || nodes.node().body_id() != Some(body) {
             return None;
         }
         let container = match self.def_kind(owner.def_id) {

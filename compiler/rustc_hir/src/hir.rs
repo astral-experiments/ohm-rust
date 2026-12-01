@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::Not;
+use std::sync::OnceLock;
 
 use rustc_abi::ExternAbi;
 use rustc_ast::util::parser::ExprPrecedence;
@@ -1336,11 +1337,16 @@ pub struct OwnerNodes<'tcx> {
     /// Pre-computed hash of the full HIR, including bodies. Used in the crate hash.
     /// Only present when incr. comp. is enabled.
     pub opt_hash: Option<Fingerprint>,
-    /// Full HIR for the current owner.
+    /// Map from local IDs to nodes and parents. Leaf functions can defer
+    /// constructing this table until a lookup needs to enter the function.
     // The zeroth node's parent should never be accessed: the owner's parent is computed by the
     // hir_owner_parent query. It is set to `ItemLocalId::INVALID` to force an ICE if accidentally
     // used.
-    pub nodes: IndexVec<ItemLocalId, ParentedNode<'tcx>>,
+    pub nodes: OnceLock<IndexVec<ItemLocalId, ParentedNode<'tcx>>>,
+    /// The owner node is also available before the index is built.
+    pub root: OwnerNode<'tcx>,
+    /// Number of local IDs assigned by lowering, including the owner.
+    pub num_nodes: usize,
     /// Content of local bodies.
     pub bodies: SortedMap<ItemLocalId, &'tcx Body<'tcx>>,
     /// Whether any node in this owner has a parsed `#[loop_match]` or `#[const_continue]`.
@@ -1352,8 +1358,7 @@ pub struct OwnerNodes<'tcx> {
 
 impl<'tcx> OwnerNodes<'tcx> {
     pub fn node(&self) -> OwnerNode<'tcx> {
-        // Indexing must ensure it is an OwnerNode.
-        self.nodes[ItemLocalId::ZERO].node.as_owner().unwrap()
+        self.root
     }
 
     /// Return an instance of `OwnerNodes` suitable for definitions that have no corresponding AST.
@@ -1365,7 +1370,10 @@ impl<'tcx> OwnerNodes<'tcx> {
             nodes: IndexVec::from_elem_n(
                 ParentedNode { parent: ItemLocalId::INVALID, node: OwnerNode::Synthetic.into() },
                 1,
-            ),
+            )
+            .into(),
+            root: OwnerNode::Synthetic,
+            num_nodes: 1,
             bodies: SortedMap::new(),
             has_loop_control_attrs: false,
             inner_defs: Some(&[]),
@@ -1377,12 +1385,13 @@ impl fmt::Debug for OwnerNodes<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OwnerNodes")
             // Do not print all the pointers to all the nodes, as it would be unreadable.
-            .field("node", &self.nodes[ItemLocalId::ZERO])
+            .field("node", &ParentedNode { parent: ItemLocalId::INVALID, node: self.root.into() })
             .field(
                 "parents",
                 &fmt::from_fn(|f| {
+                    let Some(nodes) = self.nodes.get() else { return f.write_str("<unindexed>") };
                     f.debug_list()
-                        .entries(self.nodes.iter_enumerated().map(|(id, parented_node)| {
+                        .entries(nodes.iter_enumerated().map(|(id, parented_node)| {
                             fmt::from_fn(move |f| write!(f, "({id:?}, {:?})", parented_node.parent))
                         }))
                         .finish()
