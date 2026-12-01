@@ -121,6 +121,8 @@ jobs:
           --set rust.lto=off test --stage 1
           tests/ui/traits/next-solver/rerun-if-any-opaque-or-has-infer-as-hidden-in-codegen.rs
           tests/ui/traits/object/rerun-impossible-predicates-post-analysis.rs
+          tests/ui/impl-trait/precise-capturing/outlives-pair-isolation.rs
+          tests/ui/impl-trait/precise-capturing/outlives-pair-isolation-reject.rs
 
       - name: Run metadata UI tests
         run: >-
@@ -200,6 +202,16 @@ jobs:
           --set rust.lto=off test --stage 1 tests/ui/wf/nominal-inherited-obligations.rs
           tests/ui/wf/nominal-inherited-obligations-fail.rs
           tests/incremental/nominal-inherited-obligations.rs
+          tests/incremental/cached-trait-selection.rs
+
+      - name: Run borrow checker dataflow regression tests
+        run: >-
+          python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
+          --set rust.lto=off test --stage 1
+          tests/ui/borrowck/borrowck-lend-flow-loop.rs
+          tests/ui/borrowck/two-phase-cannot-nest-mut-self-calls.rs
+          tests/ui/nll/maybe-initialized-drop.rs
+          tests/ui/nll/match-guards-partially-borrow.rs
 
       - name: Run cached hygiene unit tests
         run: >-
