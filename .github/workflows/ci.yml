@@ -217,6 +217,9 @@ jobs:
           tests/ui/const-generics/issues/issue-70180-2-stalled_on.rs
           tests/ui/coroutine/stalled-coroutine-obligations.rs
           tests/ui/inference/projection-cache-registers-obligations.rs
+          tests/ui/consts/integer-literal-const-overflow.rs
+          tests/ui/consts/integer-literal-const-suffix.rs
+          tests/incremental/foreign-integer-literal-const
           tests/incremental/implied-reference-bounds.rs
           tests/ui/implied-bounds/bevy_world_query.rs
           tests/ui/implied-bounds/normalization-placeholder-leak.rs
@@ -232,6 +235,7 @@ jobs:
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
           --set rust.lto=off test --stage 1
           tests/incremental/dropck-region-free-kinds.rs
+          tests/mir-opt/building/storage_live_dead_in_statics.rs
           tests/ui/borrowck/borrowck-lend-flow-loop.rs
           tests/ui/borrowck/two-phase-cannot-nest-mut-self-calls.rs
           tests/ui/nll/maybe-initialized-drop.rs
@@ -352,10 +356,15 @@ jobs:
             tests/run-make/incremental-attribute-proc-macro-cache
             tests/run-make/incremental-proc-macro-native-inputs
             tests/run-make/incremental-proc-macro-parse-source
+            tests/run-make/active-literal-tables
+            tests/run-make/inactive-literal-tables
             tests/run-make/incremental-retained-cache-snapshot
             tests/run-make/incremental-loaded-cache-values
             tests/run-make/incremental-module-syntax
             tests/run-make/incremental-large-byte-literal
+            tests/run-make/static-integer-array-literals
+            tests/run-make/literal-array-slices
+            tests/run-make/incremental-string-table
             tests/run-make/incremental-check-body-attrs
             tests/run-make/incremental-recomputed-query-spans
             tests/run-make/incremental-check-dependency-salt
