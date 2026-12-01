@@ -10,12 +10,12 @@ use rustc_ast::BindingMode;
 use rustc_ast::util::parser::ExprPrecedence;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::sync;
-use rustc_data_structures::unord::UnordMap;
+use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_errors::{Diagnostic, LintBuffer, MultiSpan};
 use rustc_feature::Features;
 use rustc_hir as hir;
 use rustc_hir::def::Res;
-use rustc_hir::def_id::{CrateNum, DefId};
+use rustc_hir::def_id::{CrateNum, DefId, LocalDefId};
 use rustc_hir::definitions::{DefPathData, DisambiguatedDefPathData};
 use rustc_hir::{Pat, PatKind};
 use rustc_lint_defs::{
@@ -23,7 +23,9 @@ use rustc_lint_defs::{
     UnstableLintExpectationId,
 };
 use rustc_middle::lint::{LevelSpec, StableLevelSpec, UnstableLevelSpec};
-use rustc_middle::middle::privacy::EffectiveVisibilities;
+use rustc_middle::middle::privacy::{
+    EffectiveVisibilities, EffectiveVisibility, Level as VisibilityLevel,
+};
 use rustc_middle::ty::layout::{LayoutError, LayoutOfHelpers, TyAndLayout};
 use rustc_middle::ty::print::{PrintError, PrintTraitRefExt as _, Printer, with_no_trimmed_paths};
 use rustc_middle::ty::{
@@ -80,6 +82,9 @@ pub struct LintStore {
 
     /// Lints indexed by name.
     by_name: UnordMap<String, TargetLint>,
+
+    /// Exact scoped prefixes of `by_name` keys, including aliases and removed/ignored lints.
+    tool_lint_prefixes: UnordSet<String>,
 
     /// Map of registered lint groups to what lints they expand to.
     lint_groups: FxIndexMap<&'static str, LintGroup>,
@@ -157,6 +162,7 @@ impl LintStore {
             late_lint_passes: vec![],
             late_lint_mod_passes: vec![],
             by_name: Default::default(),
+            tool_lint_prefixes: Default::default(),
             lint_groups: Default::default(),
         }
     }
@@ -208,7 +214,7 @@ impl LintStore {
             self.lints.push(lint);
 
             let id = LintId::of(lint);
-            if self.by_name.insert(lint.name_lower(), Id(id)).is_some() {
+            if self.insert_lint_name(lint.name_lower(), Id(id)).is_some() {
                 bug!("duplicate specification of lint {}", lint.name_lower())
             }
 
@@ -239,6 +245,18 @@ impl LintStore {
                 }
             }
         }
+    }
+
+    /// Keep the scoped-prefix index in sync with every lint-name insertion or replacement.
+    fn insert_lint_name(&mut self, name: String, target: TargetLint) -> Option<TargetLint> {
+        // Include every separator, even overlapping ones in programmatically registered names,
+        // to preserve the previous `starts_with(tool_prefix)` lookup exactly.
+        for (index, pair) in name.as_bytes().windows(2).enumerate() {
+            if pair == b"::" {
+                self.tool_lint_prefixes.insert(name[..index + 2].to_owned());
+            }
+        }
+        self.by_name.insert(name, target)
     }
 
     fn insert_group(&mut self, name: &'static str, group: LintGroup) {
@@ -288,7 +306,7 @@ impl LintStore {
     /// This is used by rustc to avoid warning about old rustdoc lints before rustdoc registers them as tool lints.
     #[track_caller]
     pub fn register_ignored(&mut self, name: &str) {
-        if self.by_name.insert(name.to_string(), Ignored).is_some() {
+        if self.insert_lint_name(name.to_string(), Ignored).is_some() {
             bug!("duplicate specification of lint {}", name);
         }
     }
@@ -299,11 +317,11 @@ impl LintStore {
         let Some(&Id(target)) = self.by_name.get(new_name) else {
             bug!("invalid lint renaming of {} to {}", old_name, new_name);
         };
-        self.by_name.insert(old_name.to_string(), Renamed(new_name.to_string(), target));
+        self.insert_lint_name(old_name.to_string(), Renamed(new_name.to_string(), target));
     }
 
     pub fn register_removed(&mut self, name: &str, reason: &str) {
-        self.by_name.insert(name.into(), Removed(reason.into()));
+        self.insert_lint_name(name.into(), Removed(reason.into()));
     }
 
     pub fn find_lints(&self, lint_name: &str) -> Option<&[LintId]> {
@@ -372,7 +390,7 @@ impl LintStore {
                         debug!("lints={:?}", self.by_name);
                         let tool_prefix = format!("{tool_name}::");
 
-                        return if self.by_name.keys().any(|lint| lint.starts_with(&tool_prefix)) {
+                        return if self.tool_lint_prefixes.contains(&tool_prefix) {
                             self.no_lint_suggestion(&complete_name, tool_name.as_str())
                         } else {
                             // 2. The tool isn't currently running, so no lints will be registered.
@@ -474,6 +492,46 @@ impl LintStore {
     }
 }
 
+/// Effective visibility inputs for late lints.
+///
+/// Module queries observe individual entries so that an unrelated exported item does not
+/// invalidate every module. Whole-crate passes retain their direct map lookups.
+pub enum LintEffectiveVisibilities<'tcx> {
+    /// Read entries through incremental queries.
+    PerItem(TyCtxt<'tcx>),
+    /// Read the complete map outside incremental module queries.
+    WholeCrate(&'tcx EffectiveVisibilities),
+}
+
+impl<'tcx> LintEffectiveVisibilities<'tcx> {
+    pub fn effective_vis(&self, id: LocalDefId) -> Option<&'tcx EffectiveVisibility> {
+        match self {
+            Self::PerItem(tcx) => tcx.effective_visibility(id),
+            Self::WholeCrate(visibilities) => (*visibilities).effective_vis(id),
+        }
+    }
+
+    pub fn is_public_at_level(&self, id: LocalDefId, level: VisibilityLevel) -> bool {
+        self.effective_vis(id).is_some_and(|visibility| visibility.is_public_at_level(level))
+    }
+
+    pub fn is_reachable(&self, id: LocalDefId) -> bool {
+        self.is_public_at_level(id, VisibilityLevel::Reachable)
+    }
+
+    pub fn is_exported(&self, id: LocalDefId) -> bool {
+        self.is_public_at_level(id, VisibilityLevel::Reexported)
+    }
+
+    pub fn is_directly_public(&self, id: LocalDefId) -> bool {
+        self.is_public_at_level(id, VisibilityLevel::Direct)
+    }
+
+    pub fn public_at_level(&self, id: LocalDefId) -> Option<VisibilityLevel> {
+        self.effective_vis(id).and_then(EffectiveVisibility::public_at_level)
+    }
+}
+
 /// Context for lint checking outside of type inference.
 pub struct LateContext<'tcx> {
     /// Type context we're checking in.
@@ -489,7 +547,7 @@ pub struct LateContext<'tcx> {
     pub param_env: ty::ParamEnv<'tcx>,
 
     /// Items accessible from the crate being checked.
-    pub effective_visibilities: &'tcx EffectiveVisibilities,
+    pub effective_visibilities: LintEffectiveVisibilities<'tcx>,
 
     pub last_node_with_lint_attrs: hir::HirId,
 
