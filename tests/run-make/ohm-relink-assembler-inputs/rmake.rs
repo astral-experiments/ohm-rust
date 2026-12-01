@@ -17,6 +17,7 @@ fn main() {
         cmd.input("reader.rs")
             .edition("2021")
             .extern_("engine", "libengine.rlib")
+            .arg("-Zemit-rlink")
             .arg(FLAG)
             .incremental(format!("incr-{units}"))
             .codegen_units(units)
