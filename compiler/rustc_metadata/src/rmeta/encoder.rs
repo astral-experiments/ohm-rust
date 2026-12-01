@@ -60,8 +60,8 @@ use tracing::{debug, info, instrument, trace};
 use twox_hash::XxHash3_128;
 
 use self::metadata_prefix::{
-    MetadataPrefixManifest, MetadataPrefixManifestBuilder, hash_definition_span,
-    hash_macro_token_spans, metadata_fingerprint, relocate_metadata_table,
+    DependencyHashMode, MetadataPrefixManifest, MetadataPrefixManifestBuilder,
+    hash_definition_span, hash_macro_token_spans, metadata_fingerprint, relocate_metadata_table,
     source_file_layout_fingerprint, visit_source_macro_spans,
 };
 use self::public_api_hasher::{
@@ -658,6 +658,11 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> SpanEncoder for EncodeContext<'a, 'tcx,
         }
         expn_id.krate.encode(self);
         if expn_id.krate != LOCAL_CRATE {
+            if let Some(builder) = &self.metadata_prefix_manifest
+                && matches!(builder.dependency_hashes, DependencyHashMode::Native(_))
+            {
+                self.tcx.ensure_ok().public_api_hash(expn_id.krate);
+            }
             // Index zero is reserved for the local root expansion. The old index is a lookup
             // hint because the owning crate can change its expansion order without changing MIR.
             0_u32.encode(self);
@@ -827,6 +832,9 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> Encodable<EncodeContext<'a, 'tcx, M>> f
                 }
             };
 
+            if let Some(builder) = &mut s.metadata_prefix_manifest {
+                builder.dependency_hashes.record_source(s.tcx, source_file);
+            }
             (SpanKind::Foreign, metadata_index)
         } else {
             // Record the fact that we need to encode the data for this `SourceFile`
@@ -1237,6 +1245,7 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                 on_disk_index.try_into().expect("cannot export more than U32_MAX files");
             adapted.set_some_unhashed(on_disk_index, self.lazy(&adapted_source_file));
             if let Some(builder) = &mut self.metadata_prefix_manifest {
+                builder.dependency_hashes.record_source(self.tcx, source_file);
                 builder
                     .manifest
                     .source_files
@@ -1301,6 +1310,13 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
 
         // We have already encoded some things. Get their combined size from the current position.
         stats.push(("preamble", self.position()));
+
+        if let Some(builder) = &mut self.metadata_prefix_manifest
+            && dependency_hash_refresh_allowed(tcx)
+            && MetadataPrefixManifest::clear_for_dependency_hashes(tcx.incr_comp_session)
+        {
+            builder.dependency_hashes = DependencyHashMode::refreshable(tcx);
+        }
 
         let externally_implementable_items = stat!("externally-implementable-items", || self
             .encode_externally_implementable_items(hcx));
@@ -2466,7 +2482,9 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
             }
             if should_encode_visibility(def_kind) {
                 let vis = tcx.local_visibility(local_id);
-                record!(self.tables.visibility[def_id] <- vis.map_id(|mod_id| mod_id.to_local_def_id().local_def_index), hcx, vis);
+                // Accessibility depends on the restricted module's identity. Hash that identity
+                // and write the usual local index without pulling the module's contents into it.
+                record!(self.tables.visibility[def_id] <- vis.map_id(|mod_id| mod_id.to_local_def_id().local_def_index), hcx, vis, |_| RecordMode::None);
             }
             if should_encode_stability(def_kind) {
                 self.encode_stability(def_id, hcx);
@@ -3300,7 +3318,11 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
     ) -> Hashed<LazyArray<CrateDep>> {
         empty_proc_macro!(self);
 
-        let deps = crate_deps(self.tcx).collect::<Vec<_>>();
+        let refreshes_dependency_hashes =
+            self.metadata_prefix_manifest.as_ref().is_some_and(|builder| {
+                !matches!(builder.dependency_hashes, DependencyHashMode::Tracked)
+            });
+        let deps = crate_deps(self.tcx, refreshes_dependency_hashes).collect::<Vec<_>>();
 
         {
             // Sanity-check the crate numbers
@@ -3874,7 +3896,12 @@ fn try_reuse_metadata_prefix(
         &changed_dep_node,
         DepKind::metadata_source_file_hash,
     )?;
-    let manifest = MetadataPrefixManifest::load(&manifest_path)?;
+    let permitted = if dependency_hash_refresh_allowed(tcx) {
+        DependencyHashMode::refreshable(tcx)
+    } else {
+        DependencyHashMode::Tracked
+    };
+    let (manifest, dependency_hashes) = MetadataPrefixManifest::load(&manifest_path, permitted)?;
     let file = File::open(metadata_path).ok()?;
     // SAFETY: The previous work-product remains immutable; replacement metadata is written to a
     // freshly created inode and atomically renamed only after encoding completes.
@@ -3932,6 +3959,34 @@ fn try_reuse_metadata_prefix(
     {
         return None;
     }
+    let mut updated_hashes = Vec::new();
+    if previous_root.crate_deps.num_elems != tcx.crates(()).len() {
+        return None;
+    }
+    let mut checked_end = preamble;
+    for ((mut previous, pos), (_, current, _)) in
+        previous_root.crate_deps_with_hash_positions(&metadata).zip(crate_deps(tcx, false))
+    {
+        let end = pos.checked_add(size_of::<u128>())?;
+        if pos < checked_end || end > manifest.prefix_position {
+            return None;
+        }
+        let old_svh = previous.hash;
+        if metadata.get(pos..end)? != old_svh.as_u128().to_le_bytes().as_slice() {
+            return None;
+        }
+        checked_end = end;
+        if old_svh != current.hash {
+            previous.hash = current.hash;
+            updated_hashes.push((pos, current.hash.as_u128().to_le_bytes()));
+        }
+        if previous != current {
+            return None;
+        }
+    }
+    if !updated_hashes.is_empty() && !dependency_hashes.can_refresh(tcx) {
+        return None;
+    }
     let previous_rdr_hashes = previous_root.rdr_hashes.take()?;
     let local_hashes_range = previous_rdr_hashes.local.encoded_range(&metadata)?;
     let expn_hashes_range = previous_rdr_hashes.expn.encoded_range(&metadata)?;
@@ -3957,10 +4012,17 @@ fn try_reuse_metadata_prefix(
     let mut refreshed_source_files = FxIndexSet::default();
     with_encode_metadata_header::<DefPathHashDefIdEncoder<'_>>(tcx, temporary_file.path(), |ecx| {
         let preamble = ecx.position();
-        ecx.emit_raw_bytes(&metadata[preamble..prefix_position]);
+        let mut start = preamble;
+        for (pos, bytes) in updated_hashes {
+            ecx.emit_raw_bytes(&metadata[start..pos]);
+            ecx.emit_raw_bytes(&bytes);
+            start = pos + bytes.len();
+        }
+        ecx.emit_raw_bytes(&metadata[start..prefix_position]);
         ecx.required_source_files = Some(required_source_files);
         ecx.metadata_prefix_manifest = Some(MetadataPrefixManifestBuilder {
             manifest,
+            dependency_hashes,
             protected_span_keys: FxIndexSet::default(),
             definition_span_hasher: StableHasher::new(),
         });
@@ -4301,7 +4363,8 @@ fn with_encode_metadata_header<'tcx, M: MetadataEncoder<'tcx>>(
     {
         builder.manifest.metadata_len = metadata.len();
         builder.manifest.metadata_fingerprint = metadata_fingerprint(&metadata);
-        if let Err(error) = builder.manifest.save(tcx.incr_comp_session) {
+        if let Err(error) = builder.manifest.save(tcx.incr_comp_session, &builder.dependency_hashes)
+        {
             debug!(target: "ohm_metadata_reuse", ?error, "could not persist metadata prefix manifest");
         }
     }
@@ -4441,13 +4504,31 @@ pub fn rendered_const<'tcx>(tcx: TyCtxt<'tcx>, body: &hir::Body<'_>, def_id: Loc
     }
 }
 
-fn crate_deps(tcx: TyCtxt<'_>) -> impl Iterator<Item = (CrateNum, CrateDep, Fingerprint)> + '_ {
+fn dependency_hash_refresh_allowed(tcx: TyCtxt<'_>) -> bool {
+    tcx.dep_graph.is_fully_enabled()
+        && tcx.sess.opts.unstable_opts.public_api_hash
+        && !tcx.sess.opts.unstable_opts.incremental_ignore_spans
+        && !tcx.sess.opts.unstable_opts.meta_stats
+        && tcx.sess.opts.unstable_opts.embed_metadata
+        && (!tcx.sess.opts.output_types.should_codegen()
+            || tcx.sess.opts.unstable_opts.metadata_crate_hash)
+        && !tcx.crate_types().contains(&CrateType::ProcMacro)
+}
+
+fn crate_deps(
+    tcx: TyCtxt<'_>,
+    refreshes_dependency_hashes: bool,
+) -> impl Iterator<Item = (CrateNum, CrateDep, Fingerprint)> + '_ {
     tcx.crates(()).iter().map(move |&cnum| {
         let dep = CrateDep {
             name: tcx.crate_name(cnum),
             // Ordinary metadata encodes raw foreign DefIndices and must bind to the
             // exact producer. RDR metadata resolves foreign DefIds by DefPathHash.
-            hash: if tcx.sess.opts.unstable_opts.public_api_hash {
+            hash: if refreshes_dependency_hashes {
+                // This serialized field is separately refreshed. The metadata input hash covers all upstream
+                // identities and public SVHs, including changes to dependencies with no item reads.
+                tcx.dep_graph.with_ignore(|| tcx.public_api_hash(cnum))
+            } else if tcx.sess.opts.unstable_opts.public_api_hash {
                 tcx.public_api_hash(cnum)
             } else {
                 tcx.crate_hash(cnum)
