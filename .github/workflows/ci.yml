@@ -249,11 +249,15 @@ jobs:
           tests/ui/fn/implied-bounds-unnorm-associated-type-3.rs
           tests/mir-opt/building/storage_live_dead_in_statics.rs
           tests/ui/borrowck/borrowck-lend-flow-loop.rs
+          tests/ui/borrowck/many-borrows-on-one-local.rs
           tests/ui/borrowck/two-phase-cannot-nest-mut-self-calls.rs
           tests/incremental/call-nested-reference.rs
           tests/incremental/impl-outlives-fulfillment.rs
           tests/ui/nll/maybe-initialized-drop.rs
           tests/ui/nll/match-guards-partially-borrow.rs
+          tests/incremental/projected-field-parent.rs
+          tests/ui/unsafe-binders/cat-projection.rs
+          tests/ui/sized/reject-unsized-fn-params.rs
           tests/incremental/region-scope-parents.rs
 
       - name: Run bitset unit tests
@@ -381,6 +385,7 @@ jobs:
             tests/run-make/incremental-string-table
             tests/run-make/incremental-check-body-attrs
             tests/run-make/incremental-recomputed-query-spans
+            tests/run-make/incremental-scheduled-drop-spans
             tests/run-make/incremental-check-dependency-salt
             tests/run-make/incremental-record-fields
             tests/run-make/incremental-whole-crate-metadata
