@@ -72,6 +72,10 @@ mod non_query {
         DepKindVTable { key_fingerprint_style: KeyFingerprintStyle::Opaque, ..TraitSelect() }
     }
 
+    pub(crate) fn CachedTraitEvaluation<'tcx>() -> DepKindVTable<'tcx> {
+        DepKindVTable { key_fingerprint_style: KeyFingerprintStyle::Opaque, ..TraitSelect() }
+    }
+
     pub(crate) fn CompileCodegenUnit<'tcx>() -> DepKindVTable<'tcx> {
         DepKindVTable {
             is_eval_always: false,

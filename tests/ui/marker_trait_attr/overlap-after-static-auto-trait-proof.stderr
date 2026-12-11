@@ -1,0 +1,24 @@
+error[E0283]: type annotations needed: cannot satisfy `T: Marker`
+  --> $DIR/overlap-after-static-auto-trait-proof.rs:26:6
+   |
+LL |     <T as Outer>::X
+   |      ^
+   |
+note: multiple `impl`s satisfying `T: Marker` found
+  --> $DIR/overlap-after-static-auto-trait-proof.rs:15:1
+   |
+LL | impl<T: A> Marker for T where &'static S: Send {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+LL | impl<T: B> Marker for T where &'static S: Sync {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required for `T` to implement `Outer`
+  --> $DIR/overlap-after-static-auto-trait-proof.rs:21:17
+   |
+LL | impl<T: Marker> Outer for T {
+   |         ------  ^^^^^     ^
+   |         |
+   |         unsatisfied trait bound introduced here
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0283`.

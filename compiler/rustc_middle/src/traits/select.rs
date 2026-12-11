@@ -197,6 +197,9 @@ pub enum SelectionCandidate<'tcx> {
 pub enum EvaluationResult {
     /// Evaluation successful.
     EvaluatedToOk,
+    /// A proof involving 'static with no outstanding region obligations.
+    /// It can discharge a global goal, but must not decide an overlap.
+    EvaluatedToOkWithStatic,
     /// Evaluation successful, but there were unevaluated region obligations.
     EvaluatedToOkModuloRegions,
     /// Evaluation successful, but need to rerun because opaque types got
@@ -238,6 +241,7 @@ impl EvaluationResult {
         match self {
             EvaluatedToOkModuloOpaqueTypes
             | EvaluatedToOk
+            | EvaluatedToOkWithStatic
             | EvaluatedToOkModuloRegions
             | EvaluatedToAmbig
             | EvaluatedToAmbigStackDependent => true,
@@ -252,6 +256,7 @@ impl EvaluationResult {
 
             EvaluatedToOkModuloOpaqueTypes
             | EvaluatedToOk
+            | EvaluatedToOkWithStatic
             | EvaluatedToOkModuloRegions
             | EvaluatedToAmbig
             | EvaluatedToErr => false,
