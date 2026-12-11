@@ -693,13 +693,8 @@ impl server::Server for Rustc<'_, '_> {
         trees: Vec<TokenTree<Self::TokenStream, Self::Span, Self::Symbol>>,
     ) -> Self::TokenStream {
         let mut stream = base.unwrap_or_default();
-        for tree in trees {
-            let (first, second) = (tree, &mut *self).to_internal();
-            stream.push_tree_with_gluing(first);
-            if let Some(second) = second {
-                stream.push_tree_with_gluing(second);
-            }
-        }
+        let trees = trees.into_iter().map(|tree| (tree, &mut *self).to_internal());
+        stream.extend_trees_with_gluing(trees);
         stream
     }
 
