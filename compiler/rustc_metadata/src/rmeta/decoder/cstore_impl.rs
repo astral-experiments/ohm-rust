@@ -156,11 +156,13 @@ macro_rules! provide_one {
                 DepKind::public_api_hash | DepKind::crate_hash
                 | DepKind::external_metadata_input_hash => false,
                 DepKind::def_span | DepKind::def_ident_span
+                | DepKind::mir_coroutine_runtime_info | DepKind::mir_coroutine_witnesses
                     if $tcx.dep_graph.is_fully_enabled()
                         && CStore::from_tcx($tcx).has_public_api_hash($def_id.krate) =>
                 {
-                    // Formatting can move the end of a declaration without changing its
-                    // public hash. Revalidate the span when the reader actually runs.
+                    // The public check hash can stay stable when a declaration or
+                    // coroutine location moves. Readers must revalidate the original
+                    // spans, including when a check and a build share query results.
                     $tcx.ensure_ok().external_definition_span_input($def_id.krate);
                     false
                 }
