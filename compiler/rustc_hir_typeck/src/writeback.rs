@@ -694,9 +694,10 @@ impl<'cx, 'tcx> WritebackCx<'cx, 'tcx> {
     }
 
     fn visit_field_id(&mut self, hir_id: HirId) {
-        if let Some(index) = self.fcx.typeck_results.borrow_mut().field_indices_mut().remove(hir_id)
+        if let Some(field) =
+            self.fcx.typeck_results.borrow_mut().resolved_fields_mut().remove(hir_id)
         {
-            self.typeck_results.field_indices_mut().insert(hir_id, index);
+            self.typeck_results.resolved_fields_mut().insert(hir_id, field);
         }
     }
 

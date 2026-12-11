@@ -1308,13 +1308,7 @@ impl<'tcx, Cx: TypeInformationCtxt<'tcx>, D: Delegate<'tcx>> ExprUseVisitor<'tcx
                 let base = self.cat_expr(base)?;
                 debug!(?base);
 
-                let field_idx = self
-                    .cx
-                    .typeck_results()
-                    .field_indices()
-                    .get(expr.hir_id)
-                    .cloned()
-                    .expect("Field index not found");
+                let field_idx = self.cx.typeck_results().field_index(expr.hir_id);
 
                 Ok(self.cat_projection(
                     expr.hir_id,
@@ -1726,13 +1720,7 @@ impl<'tcx, Cx: TypeInformationCtxt<'tcx>, D: Delegate<'tcx>> ExprUseVisitor<'tcx
 
                 for fp in field_pats {
                     let field_ty = self.pat_ty_adjusted(fp.pat)?;
-                    let field_index = self
-                        .cx
-                        .typeck_results()
-                        .field_indices()
-                        .get(fp.hir_id)
-                        .cloned()
-                        .expect("no index for a field");
+                    let field_index = self.cx.typeck_results().field_index(fp.hir_id);
 
                     let field_place = self.cat_projection(
                         pat.hir_id,

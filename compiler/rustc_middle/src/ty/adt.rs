@@ -297,14 +297,11 @@ impl<'tcx> AdtDef<'tcx> {
 
     /// Resolve an already adjusted identifier using just one field dependency.
     /// On a miss the caller must perform the full, tracked lookup.
-    pub fn local_field_named(
-        self,
-        ident: rustc_span::Ident,
-    ) -> Option<(FieldIdx, &'tcx ty::FieldDef)> {
+    pub fn local_field_named(self, ident: rustc_span::Ident) -> Option<&'tcx ty::FieldDef> {
         let AdtVariants::LocalStruct(tcx) = self.0.0.variants else { return None };
         // Only the candidate key is untracked. A successful projection proves
-        // precedence, hygiene and the absence of parser errors. Its fingerprint
-        // also covers the ordinal, visibility and other field properties.
+        // precedence, hygiene and the absence of parser errors. Consumers
+        // that need an ordinal must separately read `local_struct_field`.
         let id = tcx.dep_graph.with_ignore(|| {
             self.non_enum_variant()
                 .fields
@@ -312,9 +309,8 @@ impl<'tcx> AdtDef<'tcx> {
                 .find(|field| field.name == ident.name)
                 .map(|field| field.did.expect_local())
         })?;
-        let &LocalStructField { index, field, first_ctxt } = tcx.local_struct_field(id);
-        (field.name == ident.name && first_ctxt == Some(ident.span.ctxt()))
-            .then_some((index, field))
+        let (field, ctxt) = tcx.local_named_field(id)?;
+        (field.name == ident.name && ctxt == ident.span.ctxt()).then_some(field)
     }
 
     /// Read a field at a known position without depending on its siblings.
