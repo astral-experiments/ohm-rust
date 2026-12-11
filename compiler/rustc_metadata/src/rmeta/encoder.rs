@@ -78,6 +78,7 @@ use crate::rmeta::*;
 pub(crate) mod early;
 mod metadata_prefix;
 pub(super) mod public_api_hasher;
+mod static_graph;
 
 /// Stable hashes an iterator while encoding it as a LazyArray.
 ///
@@ -527,6 +528,7 @@ pub(super) struct EncodeContext<'a, 'tcx, M: MetadataEncoder<'tcx>> {
     predicate_shorthands: FxHashMap<ty::PredicateKind<'tcx>, usize>,
 
     interpret_allocs: FxIndexSet<interpret::AllocId>,
+    static_graph: Option<static_graph::Graph>,
 
     // This is used to speed up Span encoding.
     // The `usize` is an index into the `MonotonicVec`
@@ -1411,9 +1413,29 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
 
         _ = stat!("mir", || self.encode_mir(hcx));
 
-        _ = stat!("def-ids", || self.encode_def_ids(hcx, policy));
+        let pending = stat!("def-ids", || self.encode_def_ids(hcx, policy));
 
         let interpret_alloc_index = stat!("interpret-alloc-index", || {
+            // At this point all other sources of allocations, including cross-crate
+            // CTFE MIR and other statics, have registered their AllocIds. Only a
+            // short prefix of independent interpreter memory can precede this graph.
+            let candidate = pending
+                .and_then(|id| static_graph::Graph::candidate(tcx, id, &self.interpret_allocs));
+            let start = self.position();
+            if !M::HASH_PUBLIC_API
+                && let Some(input @ (id, _, _)) = candidate
+                && let Some((graph, positions)) =
+                    static_graph::Graph::replay(tcx, input, start, |data| self.emit_raw_bytes(data))
+            {
+                info!(target: "ohm_metadata_reuse", ?id, "reusing a static allocation graph");
+                let root = LazyValue::from_position(NonZero::new(start).unwrap());
+                self.tables.eval_static_initializer.set(id.index, Some(root));
+                self.static_graph = Some(graph);
+                return GraphHashed(self.lazy_array(positions));
+            }
+            if let Some(id) = pending {
+                self.encode_static_initializer(id, hcx);
+            }
             let mut interpret_alloc_index = Vec::new();
             let mut n = 0;
             trace!("beginning to encode alloc ids");
@@ -1434,6 +1456,16 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                     });
                 }
                 n = new_n;
+            }
+            if let Some(input) = candidate {
+                self.static_graph = static_graph::Graph::capture(
+                    tcx,
+                    input,
+                    start,
+                    self.position(),
+                    &self.interpret_allocs,
+                    &interpret_alloc_index,
+                );
             }
             GraphHashed(self.lazy_array(interpret_alloc_index))
         });
@@ -2710,17 +2742,43 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         encoded
     }
 
-    fn encode_def_ids<'h>(&mut self, hcx: &mut impl PublicApiHashState<'h>, policy: PrivateImpls) {
+    fn encode_static_initializer<'h>(
+        &mut self,
+        def_id: DefId,
+        hcx: &mut impl PublicApiHashState<'h>,
+    ) {
+        match self.tcx.eval_static_initializer(def_id) {
+            Ok(data) => {
+                record!(self.tables.eval_static_initializer[def_id] <- data, hcx)
+            }
+            Err(err) => match err {
+                interpret::ErrorHandled::Reported(_, _) => {
+                    self.tcx.dcx().delayed_bug(format!(
+                        "eval_static_initializer returned an error in metadata emission"
+                    ));
+                }
+                interpret::ErrorHandled::TooGeneric(span) => {
+                    span_bug!(span, "generic static???");
+                }
+            },
+        };
+    }
+
+    fn encode_def_ids<'h>(
+        &mut self,
+        hcx: &mut impl PublicApiHashState<'h>,
+        policy: PrivateImpls,
+    ) -> Option<DefId> {
         self.encode_info_for_mod(CRATE_DEF_ID, hcx);
 
         // Proc-macro crates only export proc-macro items, which are looked
         // up using `proc_macro_data`
         if self.is_proc_macro {
-            return;
+            return None;
         }
 
         let tcx = self.tcx;
-
+        let mut pending = None;
         for local_id in metadata_definitions(tcx, self.early_bodies.as_ref()) {
             let def_id = local_id.to_def_id();
             let def_kind = tcx.def_kind(local_id);
@@ -2986,23 +3044,19 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                     );
                 }
             }
-            if let DefKind::Static { .. } = def_kind {
-                if !self.tcx.is_foreign_item(def_id) {
-                    match self.tcx.eval_static_initializer(def_id) {
-                        Ok(data) => {
-                            record!(self.tables.eval_static_initializer[def_id] <- data, hcx)
-                        }
-                        Err(err) => match err {
-                            interpret::ErrorHandled::Reported(_, _) => {
-                                self.tcx.dcx().delayed_bug(format!(
-                                    "eval_static_initializer returned an error in metadata emission"
-                                ));
-                            }
-                            interpret::ErrorHandled::TooGeneric(span) => {
-                                span_bug!(span, "generic static???");
-                            }
-                        },
-                    };
+            if let DefKind::Static { nested, mutability, .. } = def_kind
+                && !tcx.is_foreign_item(def_id)
+            {
+                if M::PUBLIC_API_FORMAT
+                    && !nested
+                    && mutability == hir::Mutability::Not
+                    && pending.is_none()
+                    && tcx.dep_graph.is_fully_enabled()
+                    && static_graph::eligible(tcx, local_id)
+                {
+                    pending = Some(def_id);
+                } else {
+                    self.encode_static_initializer(def_id, hcx);
                 }
             }
             if let DefKind::Enum | DefKind::Struct | DefKind::Union = def_kind {
@@ -3121,6 +3175,7 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         for (def_id, traits) in &tcx.resolutions(()).doc_link_traits_in_scope {
             record_array!(self.tables.doc_link_traits_in_scope[def_id.to_def_id()] <- traits, hcx);
         }
+        pending
     }
 
     fn encode_externally_implementable_items<'h>(
@@ -4221,12 +4276,23 @@ impl EncodedMetadata {
     /// Optional work-product describing the reusable metadata prefix.
     pub const PREFIX_MANIFEST_EXTENSION: &'static str = "ohm-prefix-v3";
 
+    const STATIC_GRAPH_EXTENSION: &'static str = "ohm-static-graph-v1";
+
+    /// Optional directories describing independent regions of the same rmeta.
+    pub const MANIFEST_EXTENSIONS: [&'static str; 2] =
+        [Self::PREFIX_MANIFEST_EXTENSION, Self::STATIC_GRAPH_EXTENSION];
+
     /// Stores the sidecar in the incremental session so output-tempdir cleanup cannot remove it.
     pub fn prefix_manifest_path(incr_comp_session: Option<&IncrCompSession>) -> Option<PathBuf> {
+        Self::manifest_path(incr_comp_session, Self::PREFIX_MANIFEST_EXTENSION)
+    }
+
+    pub fn manifest_path(
+        incr_comp_session: Option<&IncrCompSession>,
+        extension: &str,
+    ) -> Option<PathBuf> {
         let session_directory = &incr_comp_session?.new_session_directory;
-        let file_name =
-            format!("{}.{}", Self::PREFIX_WORK_PRODUCT_NAME, Self::PREFIX_MANIFEST_EXTENSION);
-        Some(session_directory.join(file_name))
+        Some(session_directory.join(format!("{}.{extension}", Self::PREFIX_WORK_PRODUCT_NAME)))
     }
 
     #[inline]
@@ -4639,13 +4705,17 @@ pub fn encode_metadata(tcx: TyCtxt<'_>, path: &Path, ref_path: Option<&Path>) {
 
         if let Some(prefix) = tcx.dep_graph.previous_work_product(&WorkProductId::from_cgu_name(
             EncodedMetadata::PREFIX_WORK_PRODUCT_NAME,
-        )) && let Some(saved) =
-            prefix.saved_files.get(EncodedMetadata::PREFIX_MANIFEST_EXTENSION)
-            && let Some(next) = EncodedMetadata::prefix_manifest_path(Some(incr_comp_session))
-            && let Err(error) =
-                rustc_fs_util::link_or_copy(old_incr_comp_session_dir.join(saved), next)
-        {
-            debug!(target: "ohm_metadata_reuse", ?error, "could not retain optional prefix manifest");
+        )) {
+            for extension in EncodedMetadata::MANIFEST_EXTENSIONS {
+                if let Some(saved) = prefix.saved_files.get(extension)
+                    && let Some(next) =
+                        EncodedMetadata::manifest_path(Some(incr_comp_session), extension)
+                    && let Err(error) =
+                        rustc_fs_util::link_or_copy(old_incr_comp_session_dir.join(saved), next)
+                {
+                    debug!(target: "ohm_metadata_reuse", ?error, "could not retain optional manifest");
+                }
+            }
         }
 
         // Read the SVH from the old metadata header.
@@ -4856,6 +4926,7 @@ fn with_encode_metadata_header<'tcx, M: MetadataEncoder<'tcx>>(
         predicate_shorthands: Default::default(),
         source_file_cache,
         interpret_allocs: Default::default(),
+        static_graph: None,
         required_source_files,
         hash_declaration_text: M::HASH_PUBLIC_API
             && tcx.sess.opts.unstable_opts.ohm_terminal_check_hash
@@ -4915,17 +4986,23 @@ fn with_encode_metadata_header<'tcx, M: MetadataEncoder<'tcx>>(
         tcx.dcx().emit_fatal(FailWriteFile { path: ecx.opaque.path(), err });
     }
 
-    if let Some(mut builder) = ecx.metadata_prefix_manifest.take()
+    if (ecx.static_graph.is_some() || ecx.metadata_prefix_manifest.is_some())
         && let Ok(file) = File::open(path)
         // SAFETY: Encoding and root-pointer patching are complete; this invocation owns the
         // metadata output and the mapping is dropped before any later atomic rename.
         && let Ok(metadata) = unsafe { Mmap::map(file) }
     {
-        builder.manifest.metadata_len = metadata.len();
-        builder.manifest.metadata_fingerprint = metadata_fingerprint(&metadata);
-        if let Err(error) = builder.manifest.save(tcx.incr_comp_session, &builder.dependency_hashes)
-        {
-            debug!(target: "ohm_metadata_reuse", ?error, "could not persist metadata prefix manifest");
+        if let Some(graph) = ecx.static_graph.take() {
+            let _ = graph.save(tcx, &metadata);
+        }
+        if let Some(mut builder) = ecx.metadata_prefix_manifest.take() {
+            builder.manifest.metadata_len = metadata.len();
+            builder.manifest.metadata_fingerprint = metadata_fingerprint(&metadata);
+            if let Err(error) =
+                builder.manifest.save(tcx.incr_comp_session, &builder.dependency_hashes)
+            {
+                debug!(target: "ohm_metadata_reuse", ?error, "could not persist metadata prefix manifest");
+            }
         }
     }
 }
