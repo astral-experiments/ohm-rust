@@ -1026,6 +1026,11 @@ pub(crate) struct ReachabilityGraphHashes {
 }
 
 impl ReachabilityGraphHashes {
+    /// Metadata of this definition alone, before following reachability edges.
+    pub(super) fn local_payload(&self, id: LocalDefId) -> Fingerprint {
+        self.local[id]
+    }
+
     fn add_node_hash(&mut self, node: &Node<'_>, hash: Fingerprint) {
         let current_hash = match node {
             Node::DefId(id) => {
