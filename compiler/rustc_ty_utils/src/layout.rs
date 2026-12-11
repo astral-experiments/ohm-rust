@@ -622,7 +622,7 @@ fn layout_of_uncached<'tcx>(
                 )
                 .map(|mut layout| {
                     // this is similar to how ReprOptions populates its field_shuffle_seed
-                    layout.randomization_seed = tcx.def_path_hash(def_id).0.to_smaller_hash();
+                    layout.randomization_seed = tcx.coroutine_layout_seed(def_id);
                     debug!("coroutine layout ({:?}): {:#?}", ty, layout);
                     layout
                 });
@@ -733,7 +733,7 @@ fn layout_of_uncached<'tcx>(
                     return Err(error(cx, LayoutError::ReferencesError(guar)));
                 }
 
-                return map_layout(cx.calc.layout_of_union(&def.repr_for_layout(tcx), &variants));
+                return map_layout(cx.calc.layout_of_union(&def.repr_for_abi(tcx), &variants));
             }
 
             // UnsafeCell and UnsafePinned both disable niche optimizations
@@ -743,7 +743,7 @@ fn layout_of_uncached<'tcx>(
                 abi::Integer::discr_range_of_repr(
                     tcx,
                     ty,
-                    &def.repr_for_layout(tcx),
+                    &def.repr_for_abi(tcx),
                     min.start,
                     max.last,
                 )
@@ -782,7 +782,7 @@ fn layout_of_uncached<'tcx>(
             let mut layout = cx
                 .calc
                 .layout_of_struct_or_enum(
-                    &def.repr_for_layout(tcx),
+                    &def.repr_for_abi(tcx),
                     &variants,
                     def.is_enum(),
                     is_special_no_niche,
@@ -811,7 +811,7 @@ fn layout_of_uncached<'tcx>(
                 *variants[FIRST_VARIANT].raw.last_mut().unwrap() = tail_replacement;
 
                 let Ok(unsized_layout) = cx.calc.layout_of_struct_or_enum(
-                    &def.repr_for_layout(tcx),
+                    &def.repr_for_abi(tcx),
                     &variants,
                     def.is_enum(),
                     is_special_no_niche,

@@ -359,6 +359,19 @@ impl<'tcx> AdtDef<'tcx> {
         self.0.0.repr
     }
 
+    /// Use the canonical seed even for types declared in another crate. Layout
+    /// queries are never deserialized, so a request for the value always gets
+    /// the current seed. Only randomization can make it affect field order.
+    pub fn repr_for_abi(self, tcx: TyCtxt<'tcx>) -> ReprOptions {
+        let repr = self.0.0.repr;
+        if repr.can_randomize_type_layout() {
+            // A field can change its seed without changing its ABI, even at a
+            // fixed linkage salt. Recompute randomized parents in that case too.
+            tcx.dep_graph.read_index(crate::dep_graph::DepNodeIndex::FOREVER_RED_NODE);
+        }
+        repr
+    }
+
     pub fn field_representing_type_info(
         self,
         tcx: TyCtxt<'tcx>,
