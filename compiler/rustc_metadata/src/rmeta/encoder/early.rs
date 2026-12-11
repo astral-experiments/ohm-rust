@@ -144,7 +144,7 @@ pub(crate) fn prepare(tcx: TyCtxt<'_>) -> bool {
             matches!(tcx.def_kind(def_id), DefKind::Closure | DefKind::SyntheticCoroutineBody)
                 && tcx.is_coroutine(def_id.to_def_id());
         if encode_const {
-            if tcx.trivial_const(def_id).is_none() {
+            if super::metadata_const(tcx, def_id).is_none() {
                 tcx.ensure_done().mir_for_ctfe(def_id);
             }
             tcx.ensure_ok().thir_abstract_const(def_id);
