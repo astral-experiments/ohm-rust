@@ -2900,16 +2900,20 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         self.tcx.adjust_ident_and_get_scope(field, base_def.did(), self.mod_id);
 
                     let field = if let Some(field) = base_def.local_field_named(ident) {
-                        Some(field)
+                        Some((ty::ResolvedField::Named(field.did.expect_local()), field))
                     } else {
                         // Do not report errors for a struct if the struct itself is tainted.
                         if let Err(guar) = base_def.non_enum_variant().has_errors() {
                             return Ty::new_error(self.tcx(), guar);
                         }
                         self.find_adt_field(*base_def, ident)
+                            .map(|(idx, field)| (ty::ResolvedField::Index(idx), field))
                     };
-                    if let Some((idx, field)) = field {
-                        self.write_field_index(expr.hir_id, idx);
+                    if let Some((resolution, field)) = field {
+                        self.typeck_results
+                            .borrow_mut()
+                            .resolved_fields_mut()
+                            .insert(expr.hir_id, resolution);
 
                         let adjustments = self.adjust_steps(&autoderef);
                         if field.vis.is_accessible_from(def_scope, self.tcx) {

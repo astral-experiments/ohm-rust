@@ -22,6 +22,7 @@ mod packet {
 pub use packet::Packet;
 
 #[rustc_clean(cfg = "reuse", loaded_from_disk = "typeck_root,mir_borrowck")]
+#[rustc_clean(cfg = "moved", loaded_from_disk = "typeck_root")]
 pub const fn read(packet: &Packet) -> u32 {
     packet.data
 }
