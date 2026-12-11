@@ -208,7 +208,10 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     }
 
     pub(crate) fn write_field_index(&self, hir_id: HirId, index: FieldIdx) {
-        self.typeck_results.borrow_mut().field_indices_mut().insert(hir_id, index);
+        self.typeck_results
+            .borrow_mut()
+            .resolved_fields_mut()
+            .insert(hir_id, ty::ResolvedField::Index(index));
     }
 
     #[instrument(level = "debug", skip(self))]
