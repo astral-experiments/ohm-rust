@@ -1245,6 +1245,11 @@ impl<'tcx> TyCtxt<'tcx> {
         self.untracked_def_path_hash(def_id)
     }
 
+    /// Like an ADT's layout seed, this only affects field order in a randomized parent.
+    pub fn coroutine_layout_seed(self, id: DefId) -> rustc_hashes::Hash64 {
+        self.untracked_def_path_hash(id).0.to_smaller_hash()
+    }
+
     /// Reads the canonical path when restoring or validating a decoded value.
     #[inline]
     pub(super) fn untracked_def_path_hash(self, def_id: DefId) -> DefPathHash {
