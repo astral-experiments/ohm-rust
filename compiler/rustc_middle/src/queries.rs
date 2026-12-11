@@ -3170,6 +3170,9 @@ rustc_queries! {
     /// The global selection cache observed this answer for this trait goal.
     non_query CachedTraitSelection
 
+    /// The result of a global evaluation with an identical outcome.
+    non_query CachedTraitEvaluation
+
     /// Special task for compiling a CGU.
     non_query CompileCodegenUnit
     /// Special task for compiling a single `MonoItem`. Used by `rustc_codegen_cranelift`.
