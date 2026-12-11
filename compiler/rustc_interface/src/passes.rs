@@ -113,6 +113,9 @@ fn pre_expansion_lint<'a>(
 struct LintStoreExpandImpl<'a>(&'a LintStore);
 
 impl LintStoreExpand for LintStoreExpandImpl<'_> {
+    fn string_table_lints_inert(&self) -> bool {
+        self.0.string_table_lints_inert()
+    }
     fn keyword_lints_only(&self) -> bool {
         self.0.keyword_lints_only()
     }

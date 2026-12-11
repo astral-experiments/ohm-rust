@@ -4373,6 +4373,7 @@ impl MutVisitor for CondChecker<'_> {
             | ExprKind::Yield(_)
             | ExprKind::Yeet(_)
             | ExprKind::Become(_)
+            | ExprKind::StringTable { .. }
             | ExprKind::IncludedBytes(_)
             | ExprKind::FormatArgs(_)
             | ExprKind::Err(_)

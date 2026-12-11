@@ -161,6 +161,30 @@ impl LintStore {
             crate::BuiltinCombinedPreExpansionLintPass::new();
         self.pre_expansion_lint_passes.is_empty()
     }
+
+    /// The built-in early passes have no checks on unannotated tuples of
+    /// string literals. Leave those expressions intact for any other pass.
+    pub fn string_table_lints_inert(&self) -> bool {
+        let crate::BuiltinCombinedEarlyLintPass {
+            AnonymousParameters: _,
+            DoubleNegations: _,
+            EllipsisInclusiveRangePatterns: _,
+            Expr2024: _,
+            IncompleteInternalFeatures: _,
+            NonAsciiIdents: _,
+            NonCamelCaseTypes: _,
+            Precedence: _,
+            RedundantSemicolons: _,
+            SpecialModuleName: _,
+            UnsafeCode: _,
+            UnusedBraces: _,
+            UnusedDocComment: _,
+            UnusedImportBraces: _,
+            UnusedParens: _,
+            WhileTrue: _,
+        } = crate::BuiltinCombinedEarlyLintPass::new();
+        self.early_lint_passes.is_empty()
+    }
     pub fn new() -> LintStore {
         LintStore {
             lints: vec![],

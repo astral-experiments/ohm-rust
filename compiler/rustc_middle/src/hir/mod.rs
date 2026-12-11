@@ -180,6 +180,7 @@ impl<'tcx> TyCtxt<'tcx> {
         attrs: &SortedMap<ItemLocalId, &[Attribute]>,
         lint_roots: &[u32],
         define_opaque: Option<&[(Span, LocalDefId)]>,
+        packed_table: Option<ItemLocalId>,
     ) -> Hashes {
         if !self.needs_hir_hash() {
             return Hashes { bodies_hash: None, attrs_hash: None };
@@ -201,7 +202,60 @@ impl<'tcx> TyCtxt<'tcx> {
             hcx.begin_hir_owner(node.def_id().def_id, &mut stable_hasher);
             node.stable_hash(&mut hcx, &mut stable_hasher);
             // Bodies are stored out of line, so we need to pull them explicitly in the hash.
-            bodies.stable_hash(&mut hcx, &mut stable_hasher);
+            // StringTable is only constructed from a freshly parsed file with no
+            // expression attributes or macro calls in the static initializer.
+            // Its bytes and the array's range determine every literal and tuple,
+            // including their relative spans and their consecutive local IDs.
+            // Still hash the declaration, outer borrow, attributes and owner normally.
+            let table = packed_table.and_then(|id| {
+                let OwnerNode::Item(item) = node else { return None };
+                let ItemKind::Static(_, _, _, initializer) = item.kind else { return None };
+                let [(key, body)] = bodies.iter().as_slice() else { return None };
+                if !body.params.is_empty()
+                    || body.id() != initializer
+                    || *key != initializer.hir_id.local_id
+                    || !hcx.stable_hash_controls().hash_spans
+                {
+                    return None;
+                }
+                let (borrowed, array) = match body.value.kind {
+                    ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, inner) => (true, inner),
+                    _ => (false, body.value),
+                };
+                let span = array.span.data_untracked();
+                if array.hir_id.local_id != id
+                    || !matches!(array.kind, ExprKind::Array(_))
+                    || !span.ctxt.is_root()
+                    || span.parent != Some(node.def_id().def_id)
+                    || span.lo >= span.hi
+                {
+                    return None;
+                }
+                let file = self.sess.source_map().lookup_source_file(span.lo);
+                // Hash only the initializer, so edits to a sibling in this
+                // file do not invalidate the table. SourceMap positions refer
+                // to the normalized source text (including CRLF handling).
+                let start = span.lo.0.checked_sub(file.start_pos.0)? as usize;
+                let end = span.hi.0.checked_sub(file.start_pos.0)? as usize;
+                let source = file.src.as_ref()?.get(start..end)?;
+                let hash = rustc_span::SourceFileHash::new_in_memory(
+                    rustc_span::SourceFileHashAlgorithm::Blake3,
+                    source,
+                );
+                Some((hash, borrowed, body.value, array))
+            });
+            if let Some((hash, borrowed, root, array)) = table {
+                // SortedMap normally starts with the length of the bodies vector.
+                u64::MAX.stable_hash(&mut hcx, &mut stable_hasher);
+                hash.stable_hash(&mut hcx, &mut stable_hasher);
+                borrowed.stable_hash(&mut hcx, &mut stable_hasher);
+                for expr in [root, array] {
+                    expr.hir_id.local_id.stable_hash(&mut hcx, &mut stable_hasher);
+                    expr.span.stable_hash(&mut hcx, &mut stable_hasher);
+                }
+            } else {
+                bodies.stable_hash(&mut hcx, &mut stable_hasher);
+            }
             let h1 = stable_hasher.finish();
 
             Hashes { bodies_hash: Some(h1), attrs_hash: Some(h2) }

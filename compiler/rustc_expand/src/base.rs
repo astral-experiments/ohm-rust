@@ -1136,6 +1136,9 @@ pub trait ResolverExpand {
 }
 
 pub trait LintStoreExpand {
+    fn string_table_lints_inert(&self) -> bool {
+        false
+    }
     fn keyword_lints_only(&self) -> bool {
         false
     }

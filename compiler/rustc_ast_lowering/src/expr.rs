@@ -261,6 +261,25 @@ impl<'hir> LoweringContext<'_, 'hir> {
 
         let kind = match &e.kind {
             ExprKind::Array(exprs) => hir::ExprKind::Array(self.lower_exprs(exprs)),
+            ExprKind::StringTable { rows, fields } => {
+                // A tuple and its literal fields consume consecutive IDs in preorder.
+                // None can have attributes, definitions, or candidate traits to transfer.
+                self.curr_owner.packed_table = Some(expr_hir_id.local_id);
+                let width = fields.len() / rows.len();
+                let arena = self.arena;
+                let fields = fields.chunks_exact(width);
+                let tuples = arena.alloc_from_iter(rows.iter().zip(fields).map(|(&span, row)| {
+                    let hir_id = self.next_id();
+                    let span = self.lower_span(span);
+                    let values = arena.alloc_from_iter(row.iter().map(|field| {
+                        let span = self.lower_span(field.span);
+                        let lit = respan(span, LitKind::Str(field.node, StrStyle::Cooked));
+                        hir::Expr { hir_id: self.next_id(), kind: hir::ExprKind::Lit(lit), span }
+                    }));
+                    hir::Expr { hir_id, span, kind: hir::ExprKind::Tup(values) }
+                }));
+                hir::ExprKind::Array(tuples)
+            }
             ExprKind::ConstBlock(c) => hir::ExprKind::ConstBlock(self.lower_const_block(c)),
             ExprKind::Repeat(expr, count) => {
                 let expr = self.lower_expr(expr);
