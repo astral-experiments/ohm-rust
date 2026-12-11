@@ -3359,6 +3359,63 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         record_array!(self.tables.rendered_precise_capturing_args[def_id] <- precise_capturing_args, hcx);
     }
 
+    /// Keep the full coroutine layout on disk. For metadata-only checks, the generated
+    /// future's start column and the closing brace are diagnostic locations. The actual
+    /// suspension point remains in the variant table with its original span and hygiene.
+    fn check_coroutine_layout_hash<'h>(
+        &mut self,
+        layout: &mir::CoroutineLayout<'tcx>,
+        hcx: &mut impl PublicApiHashState<'h>,
+    ) -> Fingerprint {
+        use rustc_middle::ty::CoroutineArgsExt;
+        use rustc_span::DesugaringKind;
+
+        let mut hash = StableHasher::new();
+        let cx = hcx.hcx_mut();
+        let mir::CoroutineLayout {
+            field_tys,
+            variant_fields,
+            variant_source_info,
+            storage_conflicts,
+        } = layout;
+        field_tys.len().hash(&mut hash);
+        for field in field_tys {
+            let span = field.source_info.span;
+            if !span.ctxt().is_root()
+                && span.is_desugaring(DesugaringKind::Await)
+                && span.ctxt().outer_expn_data().call_site.ctxt().is_root()
+                && let Some(text) = self.declaration_text(span.with_ctxt(SyntaxContext::root()))
+            {
+                // The temporary spans the entire operand and `.await`. Retain the spelling,
+                // file and endpoint, even when the expression starts at a different column.
+                self.declaration_spans.insert(span);
+                let mut projected = field.clone();
+                projected.source_info.span = span.shrink_to_hi().with_ctxt(SyntaxContext::root());
+                (true, text, projected).stable_hash(cx, &mut hash);
+            } else {
+                (false, field).stable_hash(cx, &mut hash);
+            }
+        }
+        variant_fields.stable_hash(cx, &mut hash);
+        variant_source_info.len().hash(&mut hash);
+        for (variant, source) in variant_source_info.iter_enumerated() {
+            // These two empty states use the end of the body for debug information.
+            if matches!(
+                variant.as_usize(),
+                ty::CoroutineArgs::RETURNED | ty::CoroutineArgs::POISONED
+            ) && variant_fields[variant].is_empty()
+                && source.span.is_empty()
+            {
+                self.declaration_spans.insert(source.span);
+                (true, source.scope).stable_hash(cx, &mut hash);
+            } else {
+                (false, source).stable_hash(cx, &mut hash);
+            }
+        }
+        storage_conflicts.stable_hash(cx, &mut hash);
+        hash.finish()
+    }
+
     fn encode_mir<'h>(&mut self, hcx: &mut impl PublicApiHashState<'h>) {
         if self.is_proc_macro {
             return;
@@ -3461,11 +3518,24 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
             }
 
             if encode_coroutine && let Some(info) = tcx.mir_coroutine_runtime_info(def_id) {
-                record!(self.tables.mir_coroutine_runtime_info[def_id.to_def_id()] <- info, hcx);
+                if self.dual_check || self.hash_declaration_text {
+                    let mir::CoroutineRuntimeInfo { layout, has_async_drop } = info;
+                    let layout = self.check_coroutine_layout_hash(layout, hcx);
+                    record!(self.tables.mir_coroutine_runtime_info[def_id.to_def_id()] <- info, hcx, (layout, has_async_drop));
+                    self.declaration_spans.clear();
+                } else {
+                    record!(self.tables.mir_coroutine_runtime_info[def_id.to_def_id()] <- info, hcx);
+                }
             }
 
             if encode_coroutine && let Some(witnesses) = tcx.mir_coroutine_witnesses(def_id) {
-                record!(self.tables.mir_coroutine_witnesses[def_id.to_def_id()] <- witnesses, hcx);
+                if self.dual_check || self.hash_declaration_text {
+                    let layout = self.check_coroutine_layout_hash(witnesses, hcx);
+                    record!(self.tables.mir_coroutine_witnesses[def_id.to_def_id()] <- witnesses, hcx, layout);
+                    self.declaration_spans.clear();
+                } else {
+                    record!(self.tables.mir_coroutine_witnesses[def_id.to_def_id()] <- witnesses, hcx);
+                }
             }
         }
 
