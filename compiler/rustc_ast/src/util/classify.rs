@@ -129,6 +129,7 @@ pub fn leading_labeled_expr(mut expr: &ast::Expr) -> bool {
 
             AddrOf(..)
             | Array(..)
+            | StringTable { .. }
             | Become(..)
             | Break(..)
             | Closure(..)
@@ -227,6 +228,7 @@ pub fn expr_trailing_brace(mut expr: &ast::Expr) -> Option<TrailingBrace<'_>> {
             | Range(_, None, _)
             | Ret(None)
             | Array(_)
+            | StringTable { .. }
             | Call(_, _)
             | MethodCall(_)
             | Tup(_)

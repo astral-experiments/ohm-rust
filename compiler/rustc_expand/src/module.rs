@@ -50,7 +50,7 @@ pub enum ModError<'a> {
 
 pub(crate) fn parse_external_mod(
     sess: &Session,
-    simple_lints: bool,
+    lint_store: Option<&dyn crate::base::LintStoreExpand>,
     ident: Ident,
     span: Span, // The span to blame on errors.
     module: &ModuleData,
@@ -73,7 +73,7 @@ pub(crate) fn parse_external_mod(
             sess,
             &mp.file_path,
             span,
-            simple_lints,
+            lint_store,
             attrs.iter().all(|attr| {
                 matches!(attr.kind, rustc_ast::AttrKind::DocComment(..))
                     || sess.opts.incremental.is_none()
