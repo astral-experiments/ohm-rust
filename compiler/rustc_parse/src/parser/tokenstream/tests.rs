@@ -106,11 +106,32 @@ fn test_is_empty() {
 #[test]
 fn test_dotdotdot() {
     create_default_session_globals_then(|| {
-        let mut stream = TokenStream::default();
-        stream.push_tree_with_gluing(TokenTree::token_joint(token::Dot, sp(0, 1)));
-        stream.push_tree_with_gluing(TokenTree::token_joint(token::Dot, sp(1, 2)));
-        stream.push_tree_with_gluing(TokenTree::token_alone(token::Dot, sp(2, 3)));
+        let first = TokenTree::token_joint(token::Dot, sp(0, 1));
+        let mut stream = TokenStream::new(vec![first.clone()]);
+        let shared = stream.clone();
+        stream.extend_trees_with_gluing(
+            [
+                (TokenTree::token_joint(token::Dot, sp(1, 2)), None),
+                (TokenTree::token_alone(token::Dot, sp(2, 3)), None),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(shared, TokenStream::new(vec![first]));
         assert!(cmp_token_stream(&stream, &string_to_ts("...")));
         assert_eq!(stream.iter().count(), 1);
+    })
+}
+
+#[test]
+fn test_concat_split_literal() {
+    create_default_session_globals_then(|| {
+        let mut stream = TokenStream::default();
+        let literal = TokenTree::token_alone(
+            token::TokenKind::lit(token::Integer, sym::integer(5), None),
+            sp(1, 2),
+        );
+        let minus = TokenTree::token_joint_hidden(token::Minus, sp(0, 1));
+        stream.extend_trees_with_gluing(std::iter::once((minus, Some(literal))));
+        assert!(cmp_token_stream(&stream, &string_to_ts("-5")));
     })
 }
