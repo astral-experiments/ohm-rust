@@ -5,6 +5,7 @@ fn embedded_receipt_binds_the_input_and_donor_object() {
     let dir = TempDirBuilder::new().tempdir_in(std::env::temp_dir()).unwrap();
     let mut entry = Entry {
         name: "worker".into(),
+        caller: None,
         configuration: Fingerprint::ZERO,
         exact: Some([19; 32]),
         proof: Vec::new(),
@@ -24,7 +25,6 @@ fn embedded_receipt_binds_the_input_and_donor_object() {
         bytecode: None,
         assembly: None,
         llvm_ir: None,
-        links_from_incr_cache: Vec::new(),
     };
     fs::write(&entry.object, b"previous object").unwrap();
     entry.try_store(&module).unwrap();
