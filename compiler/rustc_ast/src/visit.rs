@@ -1013,6 +1013,8 @@ macro_rules! common_visitor_and_walkers {
             match kind {
                 ExprKind::Array(exprs) =>
                     visit_visitable!(vis, exprs),
+                ExprKind::StringTable { rows, fields } =>
+                    visit_visitable!(vis, &$($mut)? rows[..], &$($mut)? fields[..]),
                 ExprKind::ConstBlock(anon_const) =>
                     visit_visitable!(vis, anon_const),
                 ExprKind::Repeat(element, count) =>

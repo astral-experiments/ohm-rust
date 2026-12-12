@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use ast::{ForLoopKind, MatchKind};
 use rustc_ast::util::classify;
-use rustc_ast::util::literal::escape_byte_str_symbol;
+use rustc_ast::util::literal::{escape_byte_str_symbol, escape_string_symbol};
 use rustc_ast::util::parser::{self, ExprPrecedence, Fixity};
 use rustc_ast::{
     self as ast, BinOpKind, BlockCheckMode, FormatAlignment, FormatArgPosition, FormatArgsPiece,
@@ -477,6 +477,21 @@ impl<'a> State<'a> {
             }
             ast::ExprKind::Lit(token_lit) => {
                 self.print_token_literal(*token_lit, expr.span);
+            }
+            ast::ExprKind::StringTable { rows, fields } => {
+                self.word("[");
+                for row in fields.chunks_exact(fields.len() / rows.len()) {
+                    self.popen();
+                    for field in row {
+                        let lit =
+                            token::Lit::new(token::Str, escape_string_symbol(field.node), None);
+                        self.print_token_literal(lit, field.span);
+                        self.word(",");
+                    }
+                    self.pclose();
+                    self.word(",");
+                }
+                self.word("]");
             }
             ast::ExprKind::IncludedBytes(byte_sym) => {
                 let lit = token::Lit::new(

@@ -12,7 +12,9 @@
 use std::path::Path;
 
 use rustc_ast::visit::Visitor;
-use rustc_ast::{AttrKind, AttrVec, Attribute, Item, ItemKind, ModKind, ModSpans};
+use rustc_ast::{
+    self as ast, AttrKind, AttrVec, Attribute, Expr, ExprKind, Item, ItemKind, ModKind, ModSpans,
+};
 use rustc_data_structures::fx::FxIndexSet;
 use rustc_errors::Diag;
 use rustc_parse::{load_source_file, parse_module_from_source_file};
@@ -61,7 +63,9 @@ type Module = (AttrVec, ThinVec<Box<Item>>, ModSpans);
 #[derive(Clone, Copy, PartialEq, rustc_macros::Encodable, rustc_macros::Decodable)]
 struct Inputs {
     source: SourceFileHash,
-    edition: u8,
+    // Keep the format tag next to the edition so older readers also reject
+    // snapshots containing the new expression variant before decoding the AST.
+    format_and_edition: u8,
     keyword_lint_inert: bool,
     test_bodies_inert: bool,
 }
@@ -70,10 +74,11 @@ pub(super) fn parse<'s>(
     sess: &'s Session,
     path: &Path,
     span: Span,
-    keyword_lint_only: bool,
+    lint_store: Option<&dyn crate::base::LintStoreExpand>,
     outer_docs_only: bool,
     lint_items: &mut Option<Vec<u32>>,
 ) -> Result<Module, Diag<'s>> {
+    let keyword_lint_only = lint_store.is_some_and(|store| store.keyword_lints_only());
     let file = load_source_file(&sess.psess, path, Some(span));
     let parse = || {
         // Literal-only initializers contain no keywords. Preserve tokens for custom
@@ -93,11 +98,15 @@ pub(super) fn parse<'s>(
         return parse();
     }
     let keyword_lint_inert = keyword_lint_only && sess.edition() == Edition::Edition2024;
+    let string_tables = keyword_lint_inert
+        && outer_docs_only
+        && sess.opts.pretty.is_none()
+        && lint_store.is_some_and(|store| store.string_table_lints_inert());
     let inputs = Inputs {
         // Use the byte checksum in both stages, even if codegen needs
         // a separate source hash for debug info.
         source: file.input_hash(),
-        edition: sess.edition() as u8,
+        format_and_edition: sess.edition() as u8 | if string_tables { STRING_TABLES } else { 0 },
         keyword_lint_inert,
         test_bodies_inert: keyword_lint_inert
             && outer_docs_only
@@ -190,6 +199,64 @@ fn is_test_only(item: &Item) -> bool {
         )
 }
 
+const STRING_TABLES: u8 = 0x80;
+
+/// Store a generated string table as two contiguous vectors. No token is
+/// skipped by the parser. In particular, escape diagnostics and source-map
+/// effects have already been recorded before packing starts.
+fn pack_string_table(item: &mut Item) -> Option<()> {
+    let ItemKind::Static(s) = &mut item.kind else { return None };
+    if !item.attrs.is_empty() || item.tokens.is_some() {
+        return None;
+    }
+    let init = s.expr.as_deref_mut()?;
+    if !init.attrs.is_empty() || init.tokens.is_some() {
+        return None;
+    }
+    let array = match init {
+        Expr {
+            kind: ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, inner), ..
+        } => inner.as_mut(),
+        other => other,
+    };
+    let ExprKind::Array(items) = &array.kind else { return None };
+    if items.len() < 128 || !array.attrs.is_empty() || array.tokens.is_some() {
+        return None;
+    }
+    let ExprKind::Tup(first) = &items[0].kind else { return None };
+    let width = first.len();
+    if !(1..=16).contains(&width) {
+        return None;
+    }
+    let mut rows = ThinVec::with_capacity(items.len());
+    let mut fields = ThinVec::with_capacity(items.len().checked_mul(width)?);
+    for row in items {
+        let ExprKind::Tup(values) = &row.kind else { return None };
+        if !row.attrs.is_empty() || row.tokens.is_some() || values.len() != width {
+            return None;
+        }
+        rows.push(row.span);
+        for value in values {
+            let ExprKind::Lit(token) = value.kind else { return None };
+            if !value.attrs.is_empty()
+                || value.tokens.is_some()
+                || token.kind != ast::token::Str
+                || token.suffix.is_some()
+            {
+                return None;
+            }
+            let ast::LitKind::Str(symbol, ast::StrStyle::Cooked) =
+                ast::LitKind::from_token_lit(token).ok()?
+            else {
+                return None;
+            };
+            fields.push(rustc_span::respan(value.span, symbol));
+        }
+    }
+    array.kind = ExprKind::StringTable { rows, fields };
+    Some(())
+}
+
 /// Encode the syntax and effects first, then the per-file symbol dictionary.
 fn snapshot(
     file: &SourceFile,
@@ -217,8 +284,13 @@ fn snapshot(
         // when both sets of attributes consist solely of doc comments.
         let elide_tests = inputs.test_bodies_inert
             && module.0.iter().all(|a| matches!(a.kind, AttrKind::DocComment(..)));
+        let pack_tables = inputs.format_and_edition & STRING_TABLES != 0
+            && module.0.iter().all(|a| matches!(a.kind, AttrKind::DocComment(..)));
         let mut indices = Vec::new();
         for (i, item) in module.1.iter_mut().enumerate() {
+            if pack_tables && pack_string_table(item).is_some() {
+                tracing::info!(target: "ohm_module_syntax", "packed literal string table");
+            }
             let mut needs_lint = NeedsLintVisit(false);
             needs_lint.visit_item(item);
             if needs_lint.0 {
@@ -243,7 +315,7 @@ fn snapshot(
     });
     selected.encode(&mut encoder);
     module.encode(&mut encoder);
-    // The regular expansion sees the original tree on a miss.
+    // Only test bodies are omitted. Restore those on a miss.
     for (i, body, tokens) in omitted {
         let item = &mut module.1[i];
         match (&mut item.kind, body) {

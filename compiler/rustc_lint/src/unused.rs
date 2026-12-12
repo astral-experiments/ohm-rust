@@ -145,7 +145,7 @@ trait UnusedDelimLint {
         use ast::ExprKind::*;
 
         match &expr.peel_parens().kind {
-            Lit(_) | IncludedBytes(_) | Path(..) => true,
+            Lit(_) | IncludedBytes(_) | StringTable { .. } | Path(..) => true,
             Unary(_, expr)
             | Cast(expr, _)
             | Type(expr, _)

@@ -1429,7 +1429,7 @@ impl InvocationCollectorNode for Box<ast::Item> {
                     had_parse_error,
                 } = parse_external_mod(
                     ecx.sess,
-                    ecx.lint_store.is_some_and(|store| store.keyword_lints_only()),
+                    ecx.lint_store,
                     ident,
                     node.span,
                     &ecx.current_expansion.module,
