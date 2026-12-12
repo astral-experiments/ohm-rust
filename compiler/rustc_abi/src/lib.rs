@@ -2258,6 +2258,10 @@ pub struct LayoutData<FieldIdx: Idx, VariantIdx: Idx> {
     /// transmuted to `Foo<U>` we aim to create probalistically distinct seeds so that Foo can choose
     /// to reorder its fields based on that information. The current implementation is a conservative
     /// approximation of this goal.
+    // Only enclosing randomized layouts observe this seed.
+    // The compiler recomputes the layouts that can consume a seed for field
+    // ordering, even when all their field layouts have the same fingerprint.
+    #[cfg_attr(feature = "nightly", stable_hash(ignore))]
     pub randomization_seed: Hash64,
 }
 

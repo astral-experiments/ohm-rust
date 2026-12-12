@@ -52,7 +52,8 @@ const FILE_MAGIC: &[u8] = b"RSIC";
 // Metadata may carry a second set of fingerprints for terminal checks.
 // Type checking records local named field identities separately from field positions.
 // Imported coroutine layouts track the full supplier for diagnostic spans.
-const HEADER_FORMAT_VERSION: u16 = 61465;
+// Layout fingerprints omit the seed carried to randomized parents.
+const HEADER_FORMAT_VERSION: u16 = 61470;
 
 pub(crate) fn write_file_header(stream: &mut FileEncoder<'_>, sess: &Session) {
     stream.emit_raw_bytes(FILE_MAGIC);
