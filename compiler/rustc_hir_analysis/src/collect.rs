@@ -91,6 +91,7 @@ pub(crate) fn provide(providers: &mut Providers) {
         adt_def,
         local_struct_variant,
         local_struct_field,
+        local_named_field,
         fn_sig,
         impl_trait_header,
         impl_is_fully_generic_for_reflection,
@@ -1049,6 +1050,14 @@ fn local_struct_field(tcx: TyCtxt<'_>, id: LocalDefId) -> ty::LocalStructField<'
         && !earlier.iter().any(|f| f.name == field.name))
     .then(|| field.ident(tcx).normalize_to_macros_2_0().span.ctxt());
     ty::LocalStructField { index, field, first_ctxt }
+}
+
+fn local_named_field<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: LocalDefId,
+) -> Option<(&'tcx ty::FieldDef, rustc_span::SyntaxContext)> {
+    let slot = tcx.local_struct_field(id);
+    Some((slot.field, slot.first_ctxt?))
 }
 
 fn local_struct_variant(tcx: TyCtxt<'_>, def_id: LocalDefId) -> ty::VariantDef {

@@ -27,6 +27,15 @@ use crate::ty::{
     GenericArgsRef, Ty, UserArgs, tls,
 };
 
+/// A named field on a local struct retains its identity across insertions,
+/// removals and reordering of siblings. All other accesses use the index
+/// that was observed during type checking.
+#[derive(Copy, Clone, TyEncodable, TyDecodable, Debug, StableHash)]
+pub enum ResolvedField {
+    Index(FieldIdx),
+    Named(LocalDefId),
+}
+
 #[derive(TyEncodable, TyDecodable, Debug, StableHash)]
 pub struct TypeckResults<'tcx> {
     /// The `HirId::owner` all `ItemLocalId`s in this table are relative to.
@@ -39,11 +48,8 @@ pub struct TypeckResults<'tcx> {
     /// Resolved definitions for splatted function calls.
     splatted_defs: ItemLocalMap<Result<SplattedDef<'tcx>, ErrorGuaranteed>>,
 
-    /// Resolved field indices for field accesses in expressions (`S { field }`, `obj.field`)
-    /// or patterns (`S { field }`). The index is often useful by itself, but to learn more
-    /// about the field you also need definition of the variant to which the field
-    /// belongs, but it may not exist if it's a tuple field (`tuple.0`).
-    field_indices: ItemLocalMap<FieldIdx>,
+    /// Field resolutions for expressions (`S { field }`, `obj.field`) and patterns.
+    resolved_fields: ItemLocalMap<ResolvedField>,
 
     /// Stores the types for various nodes in the AST. Note that this table
     /// is not guaranteed to be populated outside inference. See
@@ -236,7 +242,7 @@ impl<'tcx> TypeckResults<'tcx> {
             hir_owner,
             type_dependent_defs: Default::default(),
             splatted_defs: Default::default(),
-            field_indices: Default::default(),
+            resolved_fields: Default::default(),
             user_provided_types: Default::default(),
             user_provided_sigs: Default::default(),
             node_types: Default::default(),
@@ -312,20 +318,22 @@ impl<'tcx> TypeckResults<'tcx> {
         LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.splatted_defs }
     }
 
-    pub fn field_indices(&self) -> LocalTableInContext<'_, FieldIdx> {
-        LocalTableInContext { hir_owner: self.hir_owner, data: &self.field_indices }
-    }
-
-    pub fn field_indices_mut(&mut self) -> LocalTableInContextMut<'_, FieldIdx> {
-        LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.field_indices }
+    pub fn resolved_fields_mut(&mut self) -> LocalTableInContextMut<'_, ResolvedField> {
+        LocalTableInContextMut { hir_owner: self.hir_owner, data: &mut self.resolved_fields }
     }
 
     pub fn field_index(&self, id: HirId) -> FieldIdx {
-        self.field_indices().get(id).cloned().expect("no index for a field")
+        self.opt_field_index(id).expect("no index for a field")
     }
 
     pub fn opt_field_index(&self, id: HirId) -> Option<FieldIdx> {
-        self.field_indices().get(id).cloned()
+        validate_hir_id_for_typeck_results(self.hir_owner, id);
+        Some(match *self.resolved_fields.get(&id.local_id)? {
+            ResolvedField::Index(index) => index,
+            // Read the ordinal in the consuming query, including during type checking
+            // itself when a closure capture needs a field projection.
+            ResolvedField::Named(field) => tls::with(|tcx| tcx.local_struct_field(field).index),
+        })
     }
 
     pub fn user_provided_types(&self) -> LocalTableInContext<'_, CanonicalUserType<'tcx>> {

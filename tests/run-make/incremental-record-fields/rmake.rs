@@ -1,7 +1,7 @@
 use run_make_support::{rfs, rustc};
 
-// A sibling rename doesn't affect a read of `data`. Swapping two fields
-// of the same type must still update the field index in the const fn.
+// A sibling rename leaves both checks clean. Reordering fields can reuse
+// the named lookup, but the const fn must use the new position of data.
 fn main() {
     let library = |directory: &str| {
         let mut cmd = rustc();
@@ -25,7 +25,7 @@ fn main() {
         cmd.cfg("renamed").cfg("swapped");
         cmd
     };
-    swapped("record").run();
+    swapped("record").cfg("moved").run();
     let warm = rfs::read("libfields.rmeta");
     swapped("record-fresh").run();
     assert!(warm == rfs::read("libfields.rmeta"));

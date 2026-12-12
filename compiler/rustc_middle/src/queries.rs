@@ -1021,6 +1021,10 @@ rustc_queries! {
         arena_cache
         desc { "computing local field `{}`", tcx.def_path_str(key) }
     }
+    /// Successful named lookup, including hygiene and visibility but not position.
+    query local_named_field(key: LocalDefId) -> Option<(&'tcx ty::FieldDef, rustc_span::SyntaxContext)> {
+        desc { "resolving the name of local field `{}`", tcx.def_path_str(key) }
+    }
     query adt_def(key: DefId) -> ty::AdtDef<'tcx> {
         desc { "computing ADT definition for `{}`", tcx.def_path_str(key) }
         cache_on_disk
