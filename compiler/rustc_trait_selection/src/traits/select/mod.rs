@@ -30,7 +30,7 @@ use rustc_middle::ty::{
     Unnormalized, Upcast, elaborate, may_use_unstable_feature,
 };
 use rustc_next_trait_solver::solve::AliasBoundKind;
-use rustc_span::bug;
+use rustc_span::{bug, sym};
 use tracing::{debug, instrument, trace};
 
 use self::EvaluationResult::*;
@@ -312,6 +312,32 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let stack = self.push_stack(TraitObligationStackList::empty(pec), obligation);
 
         self.candidate_from_obligation(&stack)
+    }
+
+    /// Limit the more precise result to acyclic proofs on primitive
+    /// pointees. A user-defined type can refer back to its own shared
+    /// reference, making the apparent result depend on the cycle head.
+    fn plain_reference_proof(
+        &self,
+        goal: ty::TraitRef<'tcx>,
+        candidate: &SelectionCandidate<'tcx>,
+    ) -> bool {
+        let ty::Ref(_, pointee, hir::Mutability::Not) = *goal.self_ty().kind() else {
+            return false;
+        };
+        if !(pointee.is_primitive() || pointee.is_str()) || self.typing_mode().is_coherence() {
+            return false;
+        }
+        match *candidate {
+            SelectionCandidate::AutoImplCandidate => {
+                self.tcx().is_diagnostic_item(sym::Sync, goal.def_id)
+            }
+            SelectionCandidate::ImplCandidate(id) => {
+                id.krate == goal.def_id.krate
+                    && self.tcx().is_diagnostic_item(sym::Send, goal.def_id)
+            }
+            _ => false,
+        }
     }
 
     #[instrument(level = "debug", skip(self), ret)]
@@ -805,8 +831,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                             let res = self
                                 .evaluate_predicates_recursively(previous_stack, subobligations);
                             if let Ok(eval_rslt) = res
-                                && (eval_rslt == EvaluatedToOk
-                                    || eval_rslt == EvaluatedToOkModuloRegions)
+                                && eval_rslt.must_apply_modulo_regions()
                                 && let Some(key) =
                                     ProjectionCacheKey::from_poly_projection_obligation(
                                         self,
@@ -1017,17 +1042,29 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
 
         debug!(?fresh_trait_pred);
 
-        // If a trait predicate is in the (local or global) evaluation cache,
-        // then we know it holds without cycles.
+        // Keep the same erased key for cycle detection and both kinds of
+        // lookup. Splitting it can push a recursive proof over the recursion
+        // limit. An answer for 'static is only exact at that instantiation.
+        let for_goal = |result| {
+            if result == EvaluatedToOkWithStatic
+                && fresh_trait_pred.has_erased_regions()
+                && !matches!(obligation.predicate.self_ty().skip_binder().kind(), ty::Ref(region, ..) if region.is_static())
+            {
+                EvaluatedToOkModuloRegions
+            } else {
+                result
+            }
+        };
+
         if let Some(result) = self.check_evaluation_cache(param_env, fresh_trait_pred) {
             debug!("CACHE HIT");
-            return Ok(result);
+            return Ok(for_goal(result));
         }
 
         if let Some(result) = stack.cache().get_provisional(fresh_trait_pred) {
             debug!("PROVISIONAL CACHE HIT");
             stack.update_reached_depth(result.reached_depth);
-            return Ok(result.result);
+            return Ok(for_goal(result.result));
         }
 
         // Check if this is a match for something already on the
@@ -1114,7 +1151,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             stack.cache().insert_provisional(stack.dfn, reached_depth, fresh_trait_pred, result);
         }
 
-        Ok(result)
+        Ok(for_goal(result))
     }
 
     /// If there is any previous entry on the stack that precisely
@@ -1300,7 +1337,18 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         // predicate.
         // See issue #80691
         if stack.fresh_trait_pred.has_erased_regions() {
-            result = result.max(EvaluatedToOkModuloRegions);
+            // The full lifetime can discharge this global obligation but
+            // must not give it preference among overlapping implementations.
+            let minimum = if stack.obligation.param_env.is_empty()
+                && self.plain_reference_proof(
+                    stack.fresh_trait_pred.skip_binder().trait_ref,
+                    candidate,
+                ) {
+                EvaluatedToOkWithStatic
+            } else {
+                EvaluatedToOkModuloRegions
+            };
+            result = result.max(minimum);
         }
 
         Ok(result)
@@ -1344,7 +1392,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         if self.can_use_global_caches(param_env, trait_pred) {
             debug!(?trait_pred, ?result, "insert_evaluation_cache global");
             // This may overwrite the cache with the same value
-            tcx.caches.evaluation_cache.insert(
+            tcx.cache_global_evaluation(
                 (infcx.typing_env(param_env), trait_pred),
                 dep_node,
                 result,
@@ -2487,7 +2535,38 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
             self.infcx.enter_forall_and_leak_universe(obligation.predicate);
         let placeholder_obligation_trait_ref = placeholder_obligation.trait_ref;
 
-        let impl_args = self.infcx.fresh_args_for_item(obligation.cause.span, impl_def_id);
+        // Matching the outer reference fixes its lifetime by equality. Use
+        // that argument directly instead of introducing a fresh region and
+        // leaving constraints that require the same proof to run again.
+        let span = obligation.cause.span;
+        let goal = placeholder_obligation_trait_ref;
+        let impl_args = if goal.def_id.krate == impl_def_id.krate
+            && obligation.param_env.is_empty()
+            // A higher-ranked goal needs the constraints from matching a
+            // fresh variable against the placeholder, including for overlap.
+            && !obligation.predicate.has_bound_vars()
+            && let ty::Ref(region, pointee, hir::Mutability::Not) =
+                *self.infcx.shallow_resolve(goal.self_ty()).kind()
+            && {
+                let pointee = self.infcx.shallow_resolve(pointee);
+                pointee.is_primitive() || pointee.is_str()
+            }
+            && self.tcx().is_diagnostic_item(sym::Send, goal.def_id)
+            && !self.typing_mode().is_coherence()
+            && let ty::Ref(param, _, _) =
+                *impl_trait_header.trait_ref.skip_binder().self_ty().kind()
+            && let ty::ReEarlyParam(param) = param.kind()
+        {
+            ty::GenericArgs::for_item(self.tcx(), impl_def_id, |arg, _| {
+                if arg.index == param.index {
+                    region.into()
+                } else {
+                    self.infcx.var_for_def(span, arg)
+                }
+            })
+        } else {
+            self.infcx.fresh_args_for_item(span, impl_def_id)
+        };
 
         let trait_ref = impl_trait_header.trait_ref.instantiate(self.tcx(), impl_args);
         debug!(?impl_trait_header);
