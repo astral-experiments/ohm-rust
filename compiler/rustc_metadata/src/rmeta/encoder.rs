@@ -42,7 +42,7 @@ use rustc_middle::traits::specialization_graph;
 use rustc_middle::ty::codec::TyEncoder;
 use rustc_middle::ty::fast_reject::{self, TreatParams};
 use rustc_middle::ty::trait_def::trait_impl_receiver_kind;
-use rustc_middle::ty::{AssocContainer, PredicateKind, Visibility};
+use rustc_middle::ty::{AssocContainer, PredicateKind, TypeVisitableExt, Visibility};
 use rustc_serialize::opaque::FileEncoder;
 use rustc_serialize::opaque::mem_encoder::MemEncoder;
 use rustc_serialize::{Decodable, Decoder, Encodable, Encoder};
@@ -379,6 +379,7 @@ fn private_inherent_impl(
     tcx: TyCtxt<'_>,
     impl_id: DefId,
     reachable: Option<&LocalDefIdSet>,
+    public_receiver: bool,
 ) -> bool {
     tcx.associated_item_def_ids(impl_id).iter().all(|&id| {
         let local = id.expect_local();
@@ -390,6 +391,9 @@ fn private_inherent_impl(
             && reachable.is_none_or(|set| !set.contains(&local))
             && !tcx.is_const_fn(id)
             && !tcx.codegen_fn_attrs(id).contains_extern_indicator()
+            // The signature of an async method names the opaque future. Its output
+            // type lives in a separate predicate that downstream lints can inspect.
+            && (!public_receiver || !tcx.fn_sig(id).skip_binder().output().has_opaque_types())
     })
 }
 
@@ -3177,20 +3181,27 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         let reachable = (isolate_private_impls && native).then(|| tcx.reachable_set(()));
         for (def_id, impls) in &tcx.crate_inherent_impls(()).0.inherent_impls {
             let adt = def_id.to_def_id();
-            if isolate_private_impls
+            let private_adt = isolate_private_impls
                 && !tcx.local_visibility(adt.expect_local()).is_public()
                 && !tcx.effective_visibilities(()).is_public_at_level(
                     adt.expect_local(),
                     VisibilityLevel::ReachableThroughImplTrait,
-                )
-            {
+                );
+            let check_private_methods = isolate_private_impls && M::HASH_PUBLIC_API && !native;
+            if private_adt || check_private_methods {
+                let mut shallow = Vec::new();
                 let mut hasher = self.tables.inherent_impls.iter_hasher();
                 let lazy = self.lazy_array_with(
                     hasher.inspect_digest(impls.iter(), hcx),
                     |this, &impl_id| {
                         // The table and its ordered list hash include every impl independently of
                         // which payload edges a consumer can observe.
-                        let mode = if private_inherent_impl(tcx, impl_id, reachable) {
+                        let mode = if (private_adt || tcx.generics_of(impl_id).count() == 0)
+                            && private_inherent_impl(tcx, impl_id, reachable, !private_adt)
+                        {
+                            if !private_adt {
+                                shallow.push(impl_id);
+                            }
                             this.spec_encoder_data.retain_public_hash(impl_id.into());
                             RecordMode::None
                         } else {
@@ -3200,6 +3211,23 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
                     },
                 );
                 self.tables.inherent_impls.set_hashed(adt.index, lazy, (adt, hasher.finish()), hcx);
+                // A public type can have blocks containing only inaccessible
+                // helpers. Lookup and lints still see their declarations. Hash
+                // those payloads here without traversing the helpers' private
+                // types. References from other metadata (e.g. a public function
+                // pointer constant) still reach the complete per-item graphs.
+                if !shallow.is_empty() {
+                    let (_, hashes) = hcx.hcx_with_def_id_hashes();
+                    let mut declarations = StableHasher::new();
+                    for id in shallow {
+                        tcx.def_path_hash(id).hash(&mut declarations);
+                        hashes.local_payload(id.expect_local()).hash(&mut declarations);
+                        for method in tcx.associated_item_def_ids(id) {
+                            hashes.local_payload(method.expect_local()).hash(&mut declarations);
+                        }
+                    }
+                    hcx.add_node_hash(&adt.into(), declarations.finish());
+                }
                 continue;
             }
             record_defaulted_array!(self.tables.inherent_impls[def_id.to_def_id()] <- impls.iter(), hcx, |def_id| {
