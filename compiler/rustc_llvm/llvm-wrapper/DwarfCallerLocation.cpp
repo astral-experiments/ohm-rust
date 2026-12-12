@@ -10,6 +10,9 @@
             "../../../src/llvm-project/llvm/lib/Bitcode/Writer/OhmCallerLocationProof.h")
 #include "../../../src/llvm-project/llvm/lib/Bitcode/Writer/OhmCallerLocationProof.h"
 #include "llvm-c/Core.h"
+#if __has_include("llvm/Bitcode/DwarfLineCertificate.h")
+#include "llvm/Bitcode/DwarfLineCertificate.h"
+#endif
 #include "llvm/Bitcode/OhmDebugObjectSignature.h"
 #if __has_include("llvm/CodeGen/OhmDebugObjectSources.h")
 #include "llvm/CodeGen/OhmDebugObjectSources.h"
@@ -601,7 +604,8 @@ extern "C" bool LLVMRustDwarfTypedContext(LLVMModuleRef M, uint8_t *Digest) {
   return true;
 }
 
-static LLVMRustBuffer *snapshot(LLVMModuleRef Ref, llvm::json::Array Native) {
+static LLVMRustBuffer *snapshot(LLVMModuleRef Ref, llvm::json::Array Native,
+                                StringRef Projection = {}) {
   auto *M = llvm::unwrap(Ref);
   auto Files = sourceKeys(*M);
   if (Files.empty())
@@ -611,11 +615,12 @@ static LLVMRustBuffer *snapshot(LLVMModuleRef Ref, llvm::json::Array Native) {
     return nullptr;
   char *Saved = nullptr;
   size_t N = 0;
-  if (!ohm_bc_save_v1(Ref, &Saved, &N) || !Saved)
+  if (Projection.empty() && (!ohm_bc_save_v1(Ref, &Saved, &N) || !Saved))
     return nullptr;
   std::unique_ptr<char, decltype(&ohm_bc_free_v1)> Ordered(Saved,
                                                            ohm_bc_free_v1);
-  if (!N || N > 128u << 20)
+  StringRef Input = Projection.empty() ? StringRef(Ordered.get(), N) : Projection;
+  if (Input.empty() || Input.size() > 128u << 20)
     return nullptr;
   std::string Owners;
   llvm::raw_string_ostream(Owners)
@@ -625,7 +630,7 @@ static LLVMRustBuffer *snapshot(LLVMModuleRef Ref, llvm::json::Array Native) {
   auto Out = std::make_unique<LLVMRustBuffer>();
   Out->data.append(reinterpret_cast<const char *>(Context.data()),
                    Context.size());
-  append(Out->data, StringRef(Ordered.get(), N));
+  append(Out->data, Input);
   append(Out->data, Owners);
   for (const auto &[Dir, File] : Files) {
     append(Out->data, Dir);
@@ -690,6 +695,50 @@ extern "C" LLVMRustBuffer *LLVMRustDwarfTypedMatchAndSnapshot(LLVMModuleRef, con
   return nullptr;
 }
 #endif
+
+extern "C" LLVMRustBuffer *LLVMRustDwarfCallerLineCertificate(LLVMModuleRef M) {
+#ifdef LLVM_OHM_CALLER_LINE_CERTIFICATE_V1
+  auto Out = std::make_unique<LLVMRustBuffer>();
+  llvm::raw_string_ostream Stream(Out->data);
+  if (llvm::writeClosedCallerLineCertificateV1(*llvm::unwrap(M), Stream))
+    return Out.release();
+#endif
+  return nullptr;
+}
+
+extern "C" LLVMRustBuffer *
+LLVMRustDwarfProjectedSnapshot(LLVMModuleRef M, const char *Current, size_t N) {
+#ifdef LLVM_OHM_CALLER_LINE_CERTIFICATE_V1
+  StringRef Input(Current, N);
+  if (Input.starts_with("OHMTLC01"))
+    return snapshot(M, {}, Input);
+#endif
+  return nullptr;
+}
+
+extern "C" LLVMRustBuffer *LLVMRustDwarfApplyCallerChanges(
+    LLVMModuleRef M, const char *Current, size_t N, const char *Owners,
+    size_t NOwners, const char *Map, size_t NMap, const char *Changes,
+    size_t NChanges, const char *Binary, size_t NBinary, LLVMRustBuffer **Next) {
+  *Next = nullptr;
+#ifdef LLVM_OHM_CALLER_LINE_CERTIFICATE_V1
+  StringRef Input(Current, N);
+  if (!Input.starts_with("OHMTLC01"))
+    return nullptr;
+  if (!canMove(*llvm::unwrap(M), {Map, NMap}))
+    return nullptr;
+  Check C{llvm::unwrap(M), {Owners, NOwners}, {Map, NMap}, {Binary, NBinary}};
+  // Rust has verified the two complete inputs and source coordinates.
+  // Resolve each old native owner and validate its actual data and DWARF.
+  bool Verified = C.check({Changes, NChanges}) != 0;
+  auto *Object = takeObject(C.result, Verified && C.calls == 1);
+  if (Object)
+    *Next = snapshot(M, std::move(C.replayedNames), Input);
+  return Object;
+#else
+  return nullptr;
+#endif
+}
 
 extern "C" LLVMRustBuffer *LLVMRustDwarfRebase(const char *Map, size_t NMap,
                                                const char *Obj, size_t NObj) {

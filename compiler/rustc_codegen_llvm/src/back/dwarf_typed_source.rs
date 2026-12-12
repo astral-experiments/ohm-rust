@@ -1,5 +1,6 @@
 //! Derive rows for the typed proof from local source bytes or imported LLVM coordinates.
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use rustc_codegen_ssa::back::write::DwarfSourceFile;
 use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
@@ -139,7 +140,7 @@ fn imported_map(
     (previous, current): (&[u8], &[u8]),
     file: &DwarfSourceFile,
     prior: &[u8],
-) -> Option<(Value, Value)> {
+) -> Option<(Value, Value, MappedFile)> {
     if prior.len() != 16 || !matches!(file.hash.kind, SourceFileHashAlgorithm::Md5) {
         return None;
     }
@@ -151,7 +152,7 @@ fn recorded_map(
     current: &[u8],
     file: &DwarfSourceFile,
     old: &str,
-) -> Option<(Value, Value)> {
+) -> Option<(Value, Value, MappedFile)> {
     let new = hex(file.hash.hash_bytes());
     let pairs = super::dwarf_certificate::imported_rows(
         previous,
@@ -166,7 +167,17 @@ fn recorded_map(
         "directory": file.directory, "filename": file.filename, "old_lines": old_lines,
         "new_lines": new_lines, "old": { "md5": old }, "new": { "md5": new }
     });
-    Some((map, proof))
+    let checked = MappedFile {
+        directory: file.directory.clone(),
+        filename: file.filename.clone(),
+        path: Path::new(&file.directory).join(&file.filename),
+        old: json!({ "md5": old }),
+        new: json!({ "md5": new }),
+        rows: pairs.into_iter().map(|[a, b]| [a as usize, b as usize]).collect(),
+        ambiguous: Vec::new(),
+        from_bytes: false,
+    };
+    Some((map, proof, checked))
 }
 
 /// Two separated edits can leave matching rows outside both the prefix and
@@ -212,12 +223,69 @@ fn middle_rows(
     Some(())
 }
 
+pub(super) struct Mapping {
+    pub(super) bytes: Vec<u8>,
+    pub(super) witness: Vec<u8>,
+    files: Vec<MappedFile>,
+}
+
+struct MappedFile {
+    directory: String,
+    filename: String,
+    path: PathBuf,
+    old: Value,
+    new: Value,
+    rows: Vec<[usize; 2]>,
+    ambiguous: Vec<usize>,
+    from_bytes: bool,
+}
+
+impl Mapping {
+    fn unique(&self, accept: impl Fn(&MappedFile) -> bool) -> Option<&MappedFile> {
+        let mut found = self.files.iter().filter(|f| accept(f));
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+
+    pub(super) fn checksums(&self, path: &Path, old: &str, new: &str) -> bool {
+        self.unique(|f| path == f.path || path == Path::new(&f.filename)).is_some_and(|f| {
+            ["md5", "sha1", "sha256"]
+                .iter()
+                .any(|&k| f.old[k].as_str() == Some(old) && f.new[k].as_str() == Some(new))
+        })
+    }
+
+    pub(super) fn debug_row(&self, path: &Path, old: u32, new: u32) -> bool {
+        self.unique(|f| path == f.path || path == Path::new(&f.filename))
+            .is_some_and(|f| f.maps(old, new))
+    }
+
+    pub(super) fn caller_row(&self, directory: &str, filename: &str, old: u32, new: u32) -> bool {
+        // Imported debug rows can describe coordinates absent from the source
+        // packet. Only original source bytes prove an independent caller slot.
+        self.unique(|f| f.directory == directory && f.filename == filename)
+            .is_some_and(|f| f.from_bytes && f.maps(old, new))
+    }
+}
+
+impl MappedFile {
+    fn maps(&self, old: u32, new: u32) -> bool {
+        let old = old as usize;
+        self.ambiguous.binary_search(&old).is_err()
+            && self
+                .rows
+                .binary_search_by_key(&old, |p| p[0])
+                .is_ok_and(|i| self.rows[i][1] == new as usize)
+    }
+}
+
 pub(super) fn mapping(
     mut sources: &[u8],
     inventory: &[DwarfSourceFile],
     proofs: Option<(&[u8], &[u8])>,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+) -> Option<Mapping> {
     let mut maps = Vec::new();
+    let mut matched = Vec::new();
     let mut witnesses = Vec::new();
     let mut seen = BTreeSet::new();
     let mut has_recorded_map = false;
@@ -239,7 +307,8 @@ pub(super) fn mapping(
                     if has_recorded_map {
                         return None;
                     }
-                    let (rows, witness) = imported_map(proofs?, file, prior)?;
+                    let (rows, witness, checked) = imported_map(proofs?, file, prior)?;
+                    matched.push(checked);
                     maps.push(rows);
                     witnesses.push(witness);
                     has_recorded_map = true;
@@ -266,9 +335,21 @@ pub(super) fn mapping(
         maps.push(
             json!({ "directory": file.directory, "filename": file.filename, "lines": lines }),
         );
+        let old = hashes(prior);
+        let new = hashes(&now);
         witnesses.push(json!({ "directory": file.directory, "filename": file.filename,
-            "old_lines": old_lines, "new_lines": new_lines, "old": hashes(prior), "new": hashes(&now),
+            "old_lines": old_lines, "new_lines": new_lines, "old": old, "new": new,
             "ambiguous_old_lines": ambiguous }));
+        matched.push(MappedFile {
+            directory: file.directory.clone(),
+            filename: file.filename.clone(),
+            path: Path::new(&file.directory).join(&file.filename),
+            old,
+            new,
+            rows: lines,
+            ambiguous,
+            from_bytes: true,
+        });
     }
     if maps.is_empty() {
         return None;
@@ -294,7 +375,8 @@ pub(super) fn mapping(
             {
                 continue;
             }
-            if let Some((rows, witness)) = recorded_map(previous, current, file, old) {
+            if let Some((rows, witness, checked)) = recorded_map(previous, current, file, old) {
+                matched.push(checked);
                 maps.push(rows);
                 witnesses.push(witness);
                 has_recorded_map = true;
@@ -308,7 +390,7 @@ pub(super) fn mapping(
         &json!({"version": version, "map_sha256": mapping_hash, "files": witnesses}),
     )
     .ok()?;
-    Some((mapping, witness))
+    Some(Mapping { bytes: mapping, witness, files: matched })
 }
 
 #[cfg(test)]

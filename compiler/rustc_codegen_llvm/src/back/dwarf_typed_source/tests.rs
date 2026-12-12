@@ -90,7 +90,10 @@ fn proposes_imported_rows_only_from_both_checked_certificates() {
     let before = imported_certificate(&old, &[2, 1]);
     let after = imported_certificate(&new, &[3, 1]);
     let pair = Some((before.as_slice(), after.as_slice()));
-    let (map, proof) = mapping(&saved, &new, pair).unwrap();
+    let checked = mapping(&saved, &new, pair).unwrap();
+    assert!(checked.debug_row(Path::new("/virtual/dep/lib.rs"), 2, 3));
+    assert!(!checked.caller_row("/virtual", "dep/lib.rs", 2, 3));
+    let Mapping { bytes: map, witness: proof, .. } = checked;
     let map: Value = serde_json::from_slice(&map).unwrap();
     let proof: Value = serde_json::from_slice(&proof).unwrap();
     assert_eq!(map["files"][0]["lines"], json!([[1, 1], [2, 3]]));
@@ -159,7 +162,7 @@ fn supplements_multi_hunk_caller_moves_with_another_files_debug_rows() {
     let saved = capture_imports(&old[..1]);
     std::fs::write(path, now).unwrap();
     let proposed = |inventory: &[DwarfSourceFile]| {
-        let (map, _) = mapping(&saved, inventory, Some((&before, &after))).unwrap();
+        let map = mapping(&saved, inventory, Some((&before, &after))).unwrap().bytes;
         serde_json::from_slice::<Value>(&map).unwrap()
     };
     let map = proposed(&new);
