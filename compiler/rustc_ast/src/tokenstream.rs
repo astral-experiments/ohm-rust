@@ -691,19 +691,28 @@ impl TokenStream {
         }
     }
 
-    /// Push `tt` onto the end of the stream, possibly gluing it to the last
-    /// token. Uses `make_mut` to maximize efficiency.
-    ///
-    /// This is intended for specific proc macro use. For general `TokenStream`
-    /// construction within the compiler just build a `Vec<TokenTree>` with
-    /// normal `Vec` operations and then do `TokenStream::new`.
-    pub fn push_tree_with_gluing(&mut self, tt: TokenTree) {
-        let vec_mut = Arc::make_mut(&mut self.0);
-
-        if Self::try_glue_to_last(vec_mut, &tt) {
-            // nothing else to do
-        } else {
-            vec_mut.push(tt);
+    /// Append a batch from a proc macro. Each input tree produces one token
+    /// tree or, for a negative literal, a minus sign and the literal. Glue at
+    /// every boundary, including the boundary with the existing stream.
+    pub fn extend_trees_with_gluing(
+        &mut self,
+        trees: impl ExactSizeIterator<Item = (TokenTree, Option<TokenTree>)>,
+    ) {
+        if trees.len() == 0 {
+            return;
+        }
+        let tokens = Arc::make_mut(&mut self.0);
+        tokens.reserve(trees.len());
+        let mut push = |tt| {
+            if !Self::try_glue_to_last(tokens, &tt) {
+                tokens.push(tt);
+            }
+        };
+        for (first, second) in trees {
+            push(first);
+            if let Some(second) = second {
+                push(second);
+            }
         }
     }
 
