@@ -47,6 +47,7 @@ fn main() {
     supplier_release();
     changed_binding();
     dependency().run();
+    same_salt_field_change();
     subject("damaged", "metadata", Some("not-loaded")).run();
     truncate_check_key();
     subject("first", "metadata", Some("not-loaded")).run();
@@ -72,6 +73,40 @@ fn main() {
     subject("third", "metadata", Some("loaded")).run_fail().assert_stderr_contains("E0308");
 
     revisit_salt();
+}
+
+// A same-size field replacement changes the seed carried into a randomized
+// parent, even though neither crate's metadata salt has changed.
+fn same_salt_field_change() {
+    for field in ["A", "B"] {
+        rfs::write(
+            "leaf.rs",
+            format!("pub struct A(pub u32); pub struct B(pub u32); pub struct Leaf(pub {field});"),
+        );
+        // A new owner evaluates the offsets independently of the previous checks.
+        rfs::write(
+            "verify.rs",
+            format!(
+                r#"
+pub const VERIFY_{field}: () = {{
+    assert!(OFFSETS[0] == offset_of!(Parent, a));
+    assert!(OFFSETS[1] == offset_of!(Parent, b));
+    assert!(OFFSETS[2] == offset_of!(Parent, c));
+    assert!(OFFSETS[3] == offset_of!(Parent, inner));
+}};
+"#
+            ),
+        );
+        let mut check = check_library("seed_change", "stable");
+        check
+            .extern_("randomized", "librandomized.rlib")
+            .arg("-Zthreads=1")
+            .incremental("seed-incr");
+        if field == "B" {
+            check.arg("-Zassert-incr-state=loaded");
+        }
+        check.run();
+    }
 }
 
 // Check an old package version, change the source, and bump the version
