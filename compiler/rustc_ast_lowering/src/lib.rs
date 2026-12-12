@@ -171,6 +171,8 @@ struct PerOwnerLoweringState<'a, 'hir> {
     // -- Accumulated outputs --
     /// Attributes inside the owner being lowered.
     attrs: SortedMap<hir::ItemLocalId, &'hir [rustc_attr_ir::Attribute]>,
+    /// A direct literal array from an unexpanded source module, if present.
+    packed_table: Option<hir::ItemLocalId>,
     /// Bodies inside the owner being lowered.
     bodies: Vec<(hir::ItemLocalId, &'hir hir::Body<'hir>)>,
     /// `#[define_opaque]` attributes
@@ -205,6 +207,7 @@ impl<'a, 'hir> PerOwnerLoweringState<'a, 'hir> {
             #[cfg(debug_assertions)]
             relowering_checker: Default::default(),
             attrs: SortedMap::default(),
+            packed_table: None,
             bodies: Vec::new(),
             define_opaque: None,
             trait_map: Default::default(),
@@ -250,8 +253,14 @@ impl<'a, 'hir> PerOwnerLoweringState<'a, 'hir> {
         let (nodes, parenting, lint_roots, inner_defs) =
             index::index_hir(tcx, node, &bodies, num_nodes, &attrs);
         // Don't hash unless necessary, because it's expensive.
-        let rustc_middle::hir::Hashes { bodies_hash, attrs_hash } =
-            tcx.hash_owner_nodes(node, &bodies, &attrs, lint_roots, define_opaque);
+        let rustc_middle::hir::Hashes { bodies_hash, attrs_hash } = tcx.hash_owner_nodes(
+            node,
+            &bodies,
+            &attrs,
+            lint_roots,
+            define_opaque,
+            self.packed_table,
+        );
         let has_loop_control_attrs = attrs.values().any(|attrs| {
             attrs.iter().any(|attr| {
                 matches!(

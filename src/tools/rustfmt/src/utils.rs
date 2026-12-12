@@ -578,6 +578,7 @@ pub(crate) fn is_block_expr(context: &RewriteContext<'_>, expr: &ast::Expr, repr
         | ast::ExprKind::Dummy
         | ast::ExprKind::Err(_)
         | ast::ExprKind::Field(..)
+        | ast::ExprKind::StringTable { .. }
         | ast::ExprKind::IncludedBytes(..)
         | ast::ExprKind::InlineAsm(..)
         | ast::ExprKind::Move(..)

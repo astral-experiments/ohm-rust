@@ -1604,6 +1604,7 @@ impl Expr {
 
             // Need parens if and only if there are prefix attributes.
             ExprKind::Array(_)
+            | ExprKind::StringTable { .. }
             | ExprKind::Await(..)
             | ExprKind::Use(..)
             | ExprKind::Block(..)
@@ -1941,6 +1942,15 @@ pub enum ExprKind {
 
     /// Acts as a null expression. Lowering it will always emit a bug.
     Dummy,
+
+    /// A source array of equal-width tuples of cooked string literals in a static.
+    /// The rows store tuple spans and the fields store decoded strings in row order.
+    /// Only used after parsing when no expansion or user AST lint can inspect the
+    /// individual rows. Lowering reconstructs the ordinary HIR for every expression.
+    StringTable {
+        rows: ThinVec<Span>,
+        fields: ThinVec<Spanned<Symbol>>,
+    },
 }
 
 /// Used to differentiate between `for` loops and `for await` loops.

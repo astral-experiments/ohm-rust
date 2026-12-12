@@ -107,18 +107,25 @@ impl Linker {
             );
             work_products.insert(id, product);
 
-            // Losing an optional prefix manifest must not invalidate the ordinary metadata.
-            if sess.opts.unstable_opts.public_api_hash
-                && let Some(manifest_path) =
-                    EncodedMetadata::prefix_manifest_path(incr_comp_session.as_ref())
-                && manifest_path.is_file()
-            {
-                // The encoder already published the manifest into the current session.
+            // Losing an optional reuse manifest must not invalidate the metadata.
+            if sess.opts.unstable_opts.public_api_hash {
                 let name = EncodedMetadata::PREFIX_WORK_PRODUCT_NAME;
-                let ext = EncodedMetadata::PREFIX_MANIFEST_EXTENSION;
-                let id = rustc_middle::dep_graph::WorkProductId::from_cgu_name(name);
-                let saved_files = [(ext.to_owned(), format!("{name}.{ext}"))].into_iter().collect();
-                work_products.insert(id, WorkProduct { cgu_name: name.to_owned(), saved_files });
+                let mut product =
+                    WorkProduct { cgu_name: name.to_owned(), saved_files: Default::default() };
+                for ext in EncodedMetadata::MANIFEST_EXTENSIONS {
+                    if let Some(file) =
+                        EncodedMetadata::manifest_path(incr_comp_session.as_ref(), ext)
+                        && file.is_file()
+                    {
+                        product.saved_files.insert(ext.to_owned(), format!("{name}.{ext}"));
+                    }
+                }
+                if !product.saved_files.is_empty() {
+                    work_products.insert(
+                        rustc_middle::dep_graph::WorkProductId::from_cgu_name(name),
+                        product,
+                    );
+                }
             }
         }
 
