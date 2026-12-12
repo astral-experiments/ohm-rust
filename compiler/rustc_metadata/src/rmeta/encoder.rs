@@ -2657,9 +2657,10 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         if self.native_line_shapes.is_none() || span.is_dummy() {
             return;
         }
-        self.update_source_file(span.lo());
+        let span = span.data();
+        self.update_source_file(span.lo);
         let (ref file, file_index) = self.source_file_cache;
-        if !file.contains(span.hi()) {
+        if !file.contains(span.hi) {
             return; // A partial span carries only its syntax context.
         }
         let index = if file.is_imported() {
@@ -2669,7 +2670,7 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         } else {
             self.required_source_files.as_ref().unwrap().get_index_of(&file_index).unwrap() as u32
         };
-        self.record_encoded_index(Node::NativeLocation(span.lo().0, span.hi().0, index));
+        self.record_encoded_index(Node::NativeLocation(span.lo.0, span.hi.0, index));
     }
 
     /// Hash each distinct native location only after the graph drops unreachable nodes.
