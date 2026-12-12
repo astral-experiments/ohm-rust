@@ -3466,7 +3466,7 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
             }
             let mut is_trivial = false;
             if encode_const {
-                if let Some((val, ty)) = tcx.trivial_const(def_id) {
+                if let Some((val, ty)) = metadata_const(tcx, def_id) {
                     is_trivial = true;
                     record!(self.tables.trivial_const[def_id.to_def_id()] <- (val, ty), hcx);
                 } else {
@@ -4196,6 +4196,74 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         let arr = dylib_dependency_formats(self.tcx).into_iter().flatten();
         hashed_lazy_array!(self, arr.map(|(_id, slot)| slot), hcx)
     }
+}
+
+/// Free, monomorphic constants are evaluated during analysis. For a large literal
+/// table, use that result in check metadata so a green query need not load and
+/// re-encode the much larger CTFE body. Leave local MIR and evaluation unchanged.
+fn metadata_const<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: LocalDefId,
+) -> Option<(rustc_middle::mir::ConstValue, Ty<'tcx>)> {
+    if let Some(value) = tcx.trivial_const(def_id) {
+        return Some(value);
+    }
+    if tcx.def_kind(def_id) != DefKind::Const
+        || tcx.codegen_output_mode(()).0
+        || tcx.crate_types() != [CrateType::Rlib]
+        || tcx.is_sdylib_interface_build()
+        || !tcx.sess.opts.output_types.contains_key(&OutputType::Metadata)
+        || tcx.sess.opts.unstable_opts.always_encode_mir
+        || tcx.sess.opts.unstable_opts.validate_mir
+    {
+        return None;
+    }
+
+    let hir::ExprKind::Array(rows) = tcx.hir_maybe_body_owned_by(def_id)?.value.kind else {
+        return None;
+    };
+    // Amortize the eligibility check and allocation encoding over many literals.
+    if rows.len() < 128
+        || tcx.generics_of(def_id).count() != 0
+        || tcx.const_of_item(def_id).is_some()
+    {
+        return None;
+    }
+
+    fn leaf(ty: Ty<'_>) -> bool {
+        match ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) => true,
+            ty::Ref(_, referent, hir::Mutability::Not) => {
+                matches!(referent.kind(), ty::Str)
+                    || matches!(referent.kind(), ty::Slice(byte) if matches!(byte.kind(), ty::Uint(ty::UintTy::U8)))
+            }
+            _ => false,
+        }
+    }
+
+    let ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+    let ty::Array(row, _) = *ty.kind() else { return None };
+    let supported = match row.kind() {
+        ty::Tuple(fields) => fields.iter().all(leaf),
+        // Bare string tables already have a compact MIR representation.
+        ty::Ref(_, t, _) if t.is_str() => false,
+        _ => leaf(row),
+    };
+    // Admit only literals and flat tuples. Do not replace operations with
+    // observable evaluation or omit any promoted bodies.
+    if !supported
+        || !rows.iter().all(|row| match row.kind {
+            hir::ExprKind::Lit(_) => true,
+            hir::ExprKind::Tup(fields) => {
+                fields.iter().all(|field| matches!(field.kind, hir::ExprKind::Lit(_)))
+            }
+            _ => false,
+        })
+        || !tcx.promoted_mir(def_id).is_empty()
+    {
+        return None;
+    }
+    Some((tcx.const_eval_poly(def_id.to_def_id()).ok()?, ty))
 }
 
 /// Used to prefetch queries which will be needed later by metadata encoding.
