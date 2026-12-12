@@ -1,0 +1,20 @@
+error: lifetime may not live long enough
+  --> $DIR/static-proof-does-not-apply-to-other-lifetimes.rs:25:5
+   |
+LL | pub fn check<'a>() {
+   |              -- lifetime `'a` defined here
+...
+LL |     need::<&'a S>();
+   |     ^^^^^^^^^^^^^ requires that `'a` must outlive `'static`
+
+error: implementation of `Trusted` is not general enough
+  --> $DIR/static-proof-does-not-apply-to-other-lifetimes.rs:27:5
+   |
+LL |     need_all::<S>();
+   |     ^^^^^^^^^^^^^^^ implementation of `Trusted` is not general enough
+   |
+   = note: `&'0 S` must implement `Trusted`, for any lifetime `'0`...
+   = note: ...but `Trusted` is actually implemented for the type `&'static S`
+
+error: aborting due to 2 previous errors
+
