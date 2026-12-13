@@ -101,4 +101,22 @@ fn main() {
         .extern_("renamed", &a)
         .arg("-Ldependency=long")
         .run();
+
+    // The sole candidate matching the filename hint has the wrong crate hash.
+    // Reject it and find the original artifact under its new name.
+    rfs::rename(&a, "long/liba-moved.rlib");
+    rustc()
+        .input("a.rs")
+        .crate_type("rlib")
+        .arg("-Cmetadata=different")
+        .arg(format!("-Cextra-filename={suffix}"))
+        .out_dir("long")
+        .run();
+    rfs::write("check.rs", "extern crate b; pub fn check() { b::make(); }");
+    rustc()
+        .input("check.rs")
+        .crate_type("rlib")
+        .extern_("b", "long/libb.rlib")
+        .arg("-Ldependency=long")
+        .run();
 }

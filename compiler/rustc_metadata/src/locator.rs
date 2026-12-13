@@ -391,12 +391,19 @@ impl<'a> CrateLocator<'a> {
         extra_prefix: &str,
         seen_paths: &mut FxHashSet<PathBuf>,
     ) -> Result<Option<Library>, CrateError> {
-        let rmeta_prefix = &format!("lib{}{}", self.crate_name, extra_prefix);
+        let name = self.crate_name.as_str();
+        let rmeta_prefix = &format!("lib{name}{extra_prefix}");
         let rlib_prefix = rmeta_prefix;
-        let dylib_prefix =
-            &format!("{}{}{}", self.target.dll_prefix, self.crate_name, extra_prefix);
-        let staticlib_prefix =
-            &format!("{}{}{}", self.target.staticlib_prefix, self.crate_name, extra_prefix);
+        let dylib_prefix = if self.target.dll_prefix == "lib" {
+            rmeta_prefix
+        } else {
+            &format!("{}{name}{extra_prefix}", self.target.dll_prefix)
+        };
+        let staticlib_prefix = if self.target.staticlib_prefix == "lib" {
+            rmeta_prefix
+        } else {
+            &format!("{}{name}{extra_prefix}", self.target.staticlib_prefix)
+        };
         let interface_prefix = rmeta_prefix;
 
         let rmeta_suffix = ".rmeta";
@@ -430,45 +437,15 @@ impl<'a> CrateLocator<'a> {
         // given that `extra_filename` comes from the `-C extra-filename`
         // option and thus can be anything, and the incorrect match will be
         // handled safely in `extract_one`.
-        let mut should_check_staticlibs = true;
-        for (prefix, suffix, kind) in [
+        let patterns = [
             (rlib_prefix.as_str(), rlib_suffix, CrateFlavor::Rlib),
             (rmeta_prefix.as_str(), rmeta_suffix, CrateFlavor::Rmeta),
             (dylib_prefix, dylib_suffix, CrateFlavor::Dylib),
             (interface_prefix, interface_suffix, CrateFlavor::SDylib),
-        ] {
-            if prefix == staticlib_prefix && suffix == staticlib_suffix {
-                should_check_staticlibs = false;
-            }
-
-            for (hash, spf_path) in
-                self.filesearch.get_library_candidates(prefix, suffix, self.path_kind)
-            {
-                info!("lib candidate: {}", spf_path.display());
-
-                let (rlibs, rmetas, dylibs, interfaces) = candidates.entry(hash).or_default();
-                {
-                    // As a performance optimisation we canonicalize the path and skip
-                    // ones we've already seen. This allows us to ignore crates
-                    // we know are exactual equal to ones we've already found.
-                    // Going to the same crate through different symlinks does not change the result.
-                    let path = try_canonicalize(&spf_path).unwrap_or_else(|_| spf_path.clone());
-                    if seen_paths.contains(&path) {
-                        continue;
-                    };
-                    seen_paths.insert(path);
-                }
-                // Use the original path (potentially with unresolved symlinks),
-                // filesystem code should not care, but this is nicer for diagnostics.
-                match kind {
-                    CrateFlavor::Rlib => rlibs.insert(spf_path),
-                    CrateFlavor::Rmeta => rmetas.insert(spf_path),
-                    CrateFlavor::Dylib => dylibs.insert(spf_path),
-                    CrateFlavor::SDylib => interfaces.insert(spf_path),
-                };
-            }
-        }
-
+        ];
+        let should_check_staticlibs = !patterns
+            .iter()
+            .any(|&(prefix, suffix, _)| prefix == staticlib_prefix && suffix == staticlib_suffix);
         if should_check_staticlibs {
             for (_, path) in self.filesearch.get_library_candidates(
                 staticlib_prefix,
@@ -477,6 +454,56 @@ impl<'a> CrateLocator<'a> {
             ) {
                 crate_rejections.via_kind.push(CrateMismatch { path, got: "static".to_string() });
             }
+        }
+
+        let mut paths = patterns.into_iter().flat_map(|(prefix, suffix, kind)| {
+            self.filesearch
+                .get_library_candidates(prefix, suffix, self.path_kind)
+                .map(move |(hash, path)| (hash, path, kind))
+        });
+        let Some(first) = paths.next() else { return Ok(None) };
+        let second = paths.next();
+        // A single candidate with no previous search needs no deduplication.
+        // Still run all normal metadata validation. If it fails and we search
+        // again without the filename suffix, remember what we already tried.
+        if second.is_none() && seen_paths.is_empty() {
+            let (_, path, kind) = first;
+            info!("lib candidate: {}", path.display());
+            let file = Some(path.clone());
+            let (rlib, rmeta, dylib, interface) = match kind {
+                CrateFlavor::Rlib => (file, None, None, None),
+                CrateFlavor::Rmeta => (None, file, None, None),
+                CrateFlavor::Dylib => (None, None, file, None),
+                CrateFlavor::SDylib => (None, None, None, file),
+            };
+            let lib = self.extract_lib(crate_rejections, rlib, rmeta, dylib, interface)?;
+            if lib.is_none() {
+                seen_paths.insert(try_canonicalize(&path).unwrap_or(path));
+            }
+            return Ok(lib.map(|(_, lib)| lib));
+        }
+        for (hash, spf_path, kind) in std::iter::once(first).chain(second).chain(paths) {
+            info!("lib candidate: {}", spf_path.display());
+
+            let (rlibs, rmetas, dylibs, interfaces) = candidates.entry(hash).or_default();
+            {
+                // As a performance optimisation we canonicalize the path and skip
+                // ones we've already seen. This allows us to ignore crates
+                // we know are exactual equal to ones we've already found.
+                // Going to the same crate through different symlinks does not change the result.
+                let path = try_canonicalize(&spf_path).unwrap_or_else(|_| spf_path.clone());
+                if !seen_paths.insert(path) {
+                    continue;
+                }
+            }
+            // Use the original path (potentially with unresolved symlinks),
+            // filesystem code should not care, but this is nicer for diagnostics.
+            match kind {
+                CrateFlavor::Rlib => rlibs.insert(spf_path),
+                CrateFlavor::Rmeta => rmetas.insert(spf_path),
+                CrateFlavor::Dylib => dylibs.insert(spf_path),
+                CrateFlavor::SDylib => interfaces.insert(spf_path),
+            };
         }
 
         // We have now collected all known libraries into a set of candidates
@@ -519,13 +546,13 @@ impl<'a> CrateLocator<'a> {
         }
     }
 
-    fn extract_lib(
+    fn extract_lib<P: IntoIterator<Item = PathBuf>>(
         &self,
         crate_rejections: &mut CrateRejections,
-        rlibs: FxIndexSet<PathBuf>,
-        rmetas: FxIndexSet<PathBuf>,
-        dylibs: FxIndexSet<PathBuf>,
-        interfaces: FxIndexSet<PathBuf>,
+        rlibs: P,
+        rmetas: P,
+        dylibs: P,
+        interfaces: P,
     ) -> Result<Option<(CrateHashes, Library)>, CrateError> {
         let mut slot = None;
         // Order here matters, rmeta should come first.
@@ -570,10 +597,10 @@ impl<'a> CrateLocator<'a> {
     // errors are emitted).
     //
     // The `PathBuf` in `slot` will only be used for diagnostic purposes.
-    fn extract_one(
+    fn extract_one<P: IntoIterator<Item = PathBuf>>(
         &self,
         crate_rejections: &mut CrateRejections,
-        m: FxIndexSet<PathBuf>,
+        m: P,
         flavor: CrateFlavor,
         slot: &mut Option<(CrateHashes, MetadataBlob, PathBuf, Symbol, CrateFlavor)>,
     ) -> Result<Option<PathBuf>, CrateError> {
@@ -586,10 +613,8 @@ impl<'a> CrateLocator<'a> {
         //
         // See also #68149 which provides more detail on why emitting the
         // dependency on the rlib is a bad thing.
-        if slot.is_some() {
-            if m.is_empty() || !self.needs_crate_flavor(flavor) {
-                return Ok(None);
-            }
+        if slot.is_some() && !self.needs_crate_flavor(flavor) {
+            return Ok(None);
         }
 
         let mut ret: Option<PathBuf> = None;
