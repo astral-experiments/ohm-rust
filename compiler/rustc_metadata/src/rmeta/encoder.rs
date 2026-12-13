@@ -1312,12 +1312,12 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
     fn encode_unhashed_crate_root(&mut self) -> LazyValue<CrateRootUnhashed> {
         // Indexed by dependency `CrateNum`, matching the numbering `encode_crate_deps` uses.
         // Slot 0 (`LOCAL_CRATE`) is filler; this crate's own value is `extra_filename`.
-        let mut dep_extra_filenames = IndexVec::from_elem_n(String::new(), 1);
-        if !self.is_proc_macro {
-            for &cnum in self.tcx.crates(()).iter() {
-                let idx = dep_extra_filenames.push(self.tcx.extra_filename(cnum).to_owned());
-                assert_eq!(idx, cnum, "dep_extra_filenames must be indexed by CrateNum");
-            }
+        let deps = if self.is_proc_macro { &[][..] } else { self.tcx.crates(()) };
+        let mut dep_extra_filenames = super::DepExtraFilenames::new(1 + deps.len());
+        dep_extra_filenames.push("");
+        for &cnum in deps {
+            assert_eq!(dep_extra_filenames.len(), cnum.as_usize());
+            dep_extra_filenames.push(self.tcx.extra_filename(cnum));
         }
 
         let root = self.lazy(CrateRootUnhashed {

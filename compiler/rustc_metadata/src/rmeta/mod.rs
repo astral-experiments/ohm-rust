@@ -372,12 +372,65 @@ const INCREMENTAL_PATHS: &[u8] = b"ohm-paths-1";
 /// the main crate hash is finalized.
 #[derive(MetadataEncodable, LazyDecodable)]
 pub(crate) struct CrateRootUnhashed {
-    extra_filename: String,
+    pub(crate) extra_filename: String,
 
     /// The `-C extra-filename` of each dependency, indexed by the `CrateNum` they had in *this*
     /// crate's encoding. The `LOCAL_CRATE` slot is unused filler so that dependency `CrateNum`s
     /// can index this directly; this crate's own value is `extra_filename` above.
-    dep_extra_filenames: IndexVec<CrateNum, String>,
+    pub(crate) dep_extra_filenames: DepExtraFilenames,
+}
+
+/// The loader consumes suffixes in crate-number order during registration.
+/// Keep the bytes together and release the entire table after resolving the dependencies.
+pub(crate) struct DepExtraFilenames {
+    offsets: Vec<usize>,
+    bytes: String,
+}
+
+impl DepExtraFilenames {
+    fn new(len: usize) -> Self {
+        let mut offsets = Vec::with_capacity(len + 1);
+        offsets.push(0);
+        Self { offsets, bytes: String::new() }
+    }
+
+    fn push(&mut self, suffix: &str) {
+        if self.bytes.is_empty() && !suffix.is_empty() {
+            // Cargo usually gives every dependency a suffix of the same length.
+            self.bytes.reserve(suffix.len().min(17) * self.offsets.capacity());
+        }
+        self.bytes.push_str(suffix);
+        self.offsets.push(self.bytes.len());
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.offsets.windows(2).map(|pair| &self.bytes[pair[0]..pair[1]])
+    }
+}
+
+// Preserve the encoding of IndexVec<CrateNum, String>.
+impl<E: rustc_serialize::Encoder> rustc_serialize::Encodable<E> for DepExtraFilenames {
+    fn encode(&self, e: &mut E) {
+        e.emit_usize(self.len());
+        for suffix in self.iter() {
+            e.emit_str(suffix);
+        }
+    }
+}
+
+impl<D: rustc_serialize::Decoder> rustc_serialize::Decodable<D> for DepExtraFilenames {
+    fn decode(d: &mut D) -> Self {
+        let len = d.read_usize();
+        let mut table = Self::new(len);
+        for _ in 0..len {
+            table.push(d.read_str());
+        }
+        table
+    }
 }
 
 /// On-disk representation of `DefId`.
