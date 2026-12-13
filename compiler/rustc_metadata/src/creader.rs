@@ -893,18 +893,7 @@ impl CStore {
 
         match result {
             (LoadResult::Previous(cnum), None) => {
-                info!("library for `{}` was loaded previously, cnum {cnum}", name);
-                // When `private_dep` is none, it indicates the directly dependent crate. If it is
-                // not specified by `--extern` on command line parameters, it may be
-                // `private-dependency` when `register_crate` is called for the first time. Then it must be updated to
-                // `public-dependency` here.
-                let private_dep = self.is_private_dep(&tcx.sess.opts.externs, name, private_dep);
-                let cdata = self.get_crate_data_mut(cnum);
-                if cdata.is_proc_macro_crate() {
-                    dep_kind = CrateDepKind::MacrosOnly;
-                }
-                cdata.set_dep_kind(cmp::max(cdata.dep_kind(), dep_kind));
-                cdata.update_and_private_dep(private_dep);
+                self.update_previous_crate(tcx, cnum, name, dep_kind, private_dep);
                 Ok(cnum)
             }
             (LoadResult::Loaded(library), host_library) => {
@@ -912,6 +901,28 @@ impl CStore {
                 self.register_crate(tcx, host_library, origin, library, dep_kind, name, private_dep)
             }
             _ => panic!(),
+        }
+    }
+
+    #[inline]
+    fn update_previous_crate(
+        &mut self,
+        tcx: TyCtxt<'_>,
+        cnum: CrateNum,
+        name: Symbol,
+        dep_kind: CrateDepKind,
+        private_dep: Option<bool>,
+    ) {
+        info!("library for `{}` was loaded previously, cnum {cnum}", name);
+        let cdata = self.get_crate_data_mut(cnum);
+        if dep_kind > cdata.dep_kind() && !cdata.is_proc_macro_crate() {
+            cdata.set_dep_kind(dep_kind);
+        }
+        // Visibility can only change from private to public. A newly discovered
+        // direct use (None) may expose a dependency previously marked private.
+        if cdata.is_private_dep() {
+            let private = self.is_private_dep(&tcx.sess.opts.externs, name, private_dep);
+            self.get_crate_data_mut(cnum).update_and_private_dep(private);
         }
     }
 
@@ -999,17 +1010,33 @@ impl CStore {
                 CrateDepKind::MacrosOnly => CrateDepKind::MacrosOnly,
                 _ => dep.kind,
             };
-            let cnum = self.maybe_resolve_crate(
-                tcx,
-                dep.name,
-                dep_kind,
-                CrateOrigin::IndirectDependency {
-                    dep_root_for_errors,
-                    parent_private: parent_is_private,
-                    dep: &dep,
-                    dep_extra_filename,
-                },
-            )?;
+            // Metadata lists transitive dependencies as well as immediate ones.
+            // On a hit only dependency kind and visibility can change.
+            let cnum = if let Some(cnum) = self.existing_match(dep.name, Some(dep.hash)) {
+                if !dep.name.as_str().is_ascii() {
+                    return Err(CrateError::NonAsciiName(dep.name));
+                }
+                self.update_previous_crate(
+                    tcx,
+                    cnum,
+                    dep.name,
+                    dep_kind,
+                    Some(parent_is_private || dep.is_private),
+                );
+                cnum
+            } else {
+                self.maybe_resolve_crate(
+                    tcx,
+                    dep.name,
+                    dep_kind,
+                    CrateOrigin::IndirectDependency {
+                        dep_root_for_errors,
+                        parent_private: parent_is_private,
+                        dep: &dep,
+                        dep_extra_filename,
+                    },
+                )?
+            };
             if metadata.legacy_sysroot && !self.get_crate_data(cnum).is_legacy_sysroot() {
                 // A legacy SDK library may only bind to a member of that same installed SDK.
                 return Err(CrateError::NotFound(dep.name));
