@@ -86,4 +86,19 @@ fn main() {
     // being non-deterministic.
     let b_one_again = build_b("b-one-again", &a_one);
     diff().expected_text("b-one", &b_one).actual_text("b-one-again", b_one_again).run();
+
+    // Resolve the same crate transitively through b and directly through an alias.
+    // A suffix longer than a Cargo hash must survive the unhashed root intact.
+    rfs::create_dir("long");
+    let suffix = "-longer-than-a-cargo-hash";
+    let a = build_a("long", suffix);
+    build_b("long", &a);
+    rustc().arg("-Zls=root").input("long/libb.rlib").run().assert_stdout_contains(suffix);
+    rustc()
+        .input("c.rs")
+        .crate_type("rlib")
+        .extern_("b", "long/libb.rlib")
+        .extern_("renamed", &a)
+        .arg("-Ldependency=long")
+        .run();
 }

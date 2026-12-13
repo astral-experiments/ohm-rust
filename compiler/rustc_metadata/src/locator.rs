@@ -544,7 +544,7 @@ impl<'a> CrateLocator<'a> {
         }
 
         let source = CrateSource { rmeta, rlib, dylib, sdylib_interface };
-        Ok(slot.map(|(svh, metadata, _, _)| (svh, Library { source, metadata })))
+        Ok(slot.map(|(svh, metadata, _, name, _)| (svh, Library { name, source, metadata })))
     }
 
     fn needs_crate_flavor(&self, flavor: CrateFlavor) -> bool {
@@ -575,7 +575,7 @@ impl<'a> CrateLocator<'a> {
         crate_rejections: &mut CrateRejections,
         m: FxIndexSet<PathBuf>,
         flavor: CrateFlavor,
-        slot: &mut Option<(CrateHashes, MetadataBlob, PathBuf, CrateFlavor)>,
+        slot: &mut Option<(CrateHashes, MetadataBlob, PathBuf, Symbol, CrateFlavor)>,
     ) -> Result<Option<PathBuf>, CrateError> {
         // If we are producing an rlib, and we've already loaded metadata, then
         // we should not attempt to discover further crate sources (unless we're
@@ -605,7 +605,7 @@ impl<'a> CrateLocator<'a> {
                 debug!("skipping empty file");
                 continue;
             }
-            let (hash, metadata) = match get_metadata_section(
+            let ((hash, name, is_stub), metadata) = match get_metadata_section(
                 self.target,
                 flavor,
                 &lib,
@@ -674,7 +674,7 @@ impl<'a> CrateLocator<'a> {
             // were produced in a way where one has full metadata and the other hasn't, it would
             // mean that they were compiled using different compiler flags and probably also have
             // a different SVH value.
-            if metadata.get_header().is_stub {
+            if is_stub {
                 // `is_stub` should never be true for .rmeta files.
                 assert_ne!(flavor, CrateFlavor::Rmeta);
 
@@ -684,7 +684,7 @@ impl<'a> CrateLocator<'a> {
                     return Err(CrateError::FullMetadataNotFound(self.crate_name, flavor));
                 }
             } else {
-                *slot = Some((hash, metadata, lib.clone(), flavor));
+                *slot = Some((hash, metadata, lib.clone(), name, flavor));
             }
             ret = Some(lib);
         }
@@ -701,7 +701,7 @@ impl<'a> CrateLocator<'a> {
         crate_rejections: &mut CrateRejections,
         metadata: &MetadataBlob,
         libpath: &Path,
-    ) -> Option<CrateHashes> {
+    ) -> Option<(CrateHashes, Symbol, bool)> {
         let header = metadata.get_header();
         if header.is_proc_macro_crate != self.is_proc_macro {
             info!(
@@ -737,7 +737,7 @@ impl<'a> CrateLocator<'a> {
             }
         }
 
-        Some(hashes)
+        Some((hashes, header.name, header.is_stub))
     }
 
     fn find_commandline_library(
