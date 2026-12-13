@@ -819,12 +819,13 @@ extern "C" LLVMRustResult LLVMRustOptimize(
       !LLVMPluginsLen && !ExtraPassesLen &&
       TM->getTargetTriple().getArch() == Triple::x86_64 &&
       TM->getTargetTriple().isOSLinux() &&
-      TM->getOptLevel() == CodeGenOptLevel::None &&
-      !TheModule->getNamedMetadata("llvm.dbg.cu");
-  bool BuildHelper = CanOptimizeHelper &&
+      TM->getOptLevel() == CodeGenOptLevel::None;
+  bool NoDebug = !TheModule->getNamedMetadata("llvm.dbg.cu");
+  bool BuildHelper = CanOptimizeHelper && NoDebug &&
                      hasHostHelperFlag(*TheModule, "ohm.build-script-helper");
   if (CanOptimizeHelper && !BuildHelper &&
-      hasHostHelperFlag(*TheModule, "ohm.proc-macro-helper") &&
+      ((NoDebug && hasHostHelperFlag(*TheModule, "ohm.proc-macro-helper")) ||
+       hasHostHelperFlag(*TheModule, "ohm.shared-macro-dependency")) &&
       importsMacroAPI(*TheModule)) {
     // The CGU owns this target machine through object emission. Optimize
     // both the IR and register allocation for repeated macro expansions.
