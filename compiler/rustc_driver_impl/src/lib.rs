@@ -192,7 +192,30 @@ pub fn run_compiler(at_args: &[String], callbacks: &mut (dyn Callbacks + Send)) 
         HandledOptions::HelpOnly(matches) => (matches, true),
     };
 
-    let sopts = config::build_session_options(&mut default_early_dcx, &matches);
+    let mut sopts = config::build_session_options(&mut default_early_dcx, &matches);
+    // Recognize only Ohm Cargo's automatic frontend setting. An explicit
+    // override, even one repeating the default, must retain its usual effect.
+    if sopts.unstable_opts.ohm_shared_stages
+        && sopts.unstable_opts.public_api_hash
+        && !sopts.output_types.should_codegen()
+        && sopts.output_types.contains_key(&OutputType::Metadata)
+        && sopts.cg.metadata.len() == 1
+        && let Some(root) = &sopts.incremental
+        && let Some(name) = &sopts.crate_name
+        && matches!(&args[..], [stages, hash, threads, cgus, ..]
+            if stages == "-Zohm-shared-stages" && hash == "-Zpublic-api-hash"
+            && threads == "-Zthreads=8" && cgus == "-Zohm-caller-local-cgus")
+        && !["jobs", "jobs-frontend", "jobs-backend", "jobs-linker"]
+            .iter()
+            .any(|opt| matches.opt_present(opt))
+        && matches.opt_strs("Z").iter().filter(|z| z.starts_with("threads")).count() == 1
+        && env::var("CARGO_CRATE_NAME").is_ok_and(|value| value == *name)
+        && passes::has_small_ohm_check(root, name)
+    {
+        // A dependency update can change the Cargo salt while leaving most
+        // queries reusable. Loading that graph usually leaves little parallel work.
+        sopts.jobs.frontend = None;
+    }
     // fully initialize ice path static once unstable options are available as context
     let ice_file = ice_path_with_config(Some(&sopts.unstable_opts)).clone();
 

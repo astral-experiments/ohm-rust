@@ -11,7 +11,10 @@ mod rdr_hashes;
 mod save;
 mod work_product;
 
-pub use fs::{finalize_session_directory, in_incr_comp_dir_sess, in_old_incr_comp_dir_sess};
+pub use fs::{
+    finalize_session_directory, has_small_ohm_check, in_incr_comp_dir_sess,
+    in_old_incr_comp_dir_sess,
+};
 pub use load::{load_query_result_cache, setup_dep_graph};
 pub(crate) use save::save_dep_graph;
 pub use save::{save_shared_stages_checkpoint, save_work_product_index};
