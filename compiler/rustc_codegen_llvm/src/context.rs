@@ -616,6 +616,30 @@ pub(crate) unsafe fn create_module<'ll>(
         }
     }
 
+    // Unoptimized shared dependencies can also run as part of macro expansion.
+    // LLVM selects only units that call the compiler's token API directly.
+    let opts = &sess.opts;
+    if opts.unstable_opts.ohm_shared_stages
+        && opts.unstable_opts.public_api_hash
+        && opts.unstable_opts.ohm_check_relink_inputs
+        && sess.sanitizers().is_empty()
+        && !opts.unstable_opts.debuginfo_for_profiling
+        && opts.optimize == rustc_session::config::OptLevel::No
+        && opts.incremental.is_none()
+        && matches!(opts.debuginfo, DebugInfo::None | DebugInfo::LineTablesOnly)
+        && opts.cg.llvm_args.is_empty()
+        && opts.unstable_opts.llvm_module_flag.is_empty()
+        && tcx.crate_types() == [CrateType::Rlib]
+        && tcx.crates(()).iter().any(|&c| tcx.crate_name(c) == rustc_span::sym::proc_macro)
+    {
+        llvm::add_module_flag_u32(
+            llmod,
+            llvm::ModuleFlagMergeBehavior::Max,
+            "ohm.shared-macro-dependency",
+            1,
+        );
+    }
+
     // Add module flags specified via -Z llvm_module_flag
     for (key, value, merge_behavior) in &sess.opts.unstable_opts.llvm_module_flag {
         let merge_behavior = match merge_behavior.as_str() {
