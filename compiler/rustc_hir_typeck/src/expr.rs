@@ -2015,10 +2015,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         };
         let adt_kind = adt.adt_kind();
 
+        let lookup = variant.field_lookup(tcx);
         let mut remaining_fields = variant
             .fields
             .iter_enumerated()
-            .map(|(i, field)| (field.ident(tcx).normalize_to_macros_2_0(), (i, field)))
+            .map(|(i, field)| (lookup(field), (i, field)))
             .collect::<UnordMap<_, _>>();
 
         let mut seen_fields = FxHashMap::default();
@@ -2855,8 +2856,10 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             return None;
         }
 
-        for (field_idx, field) in base_def.non_enum_variant().fields.iter_enumerated() {
-            if field.ident(self.tcx).normalize_to_macros_2_0() == ident {
+        let variant = base_def.non_enum_variant();
+        let lookup = variant.field_lookup(self.tcx);
+        for (field_idx, field) in variant.fields.iter_enumerated() {
+            if field.name == ident.name && lookup(field) == ident {
                 // We found the field we wanted.
                 return Some((field_idx, field));
             }

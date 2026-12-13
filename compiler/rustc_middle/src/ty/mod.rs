@@ -1372,6 +1372,22 @@ impl VariantDef {
         self.is_field_list_non_exhaustive() && !self.def_id.is_local()
     }
 
+    /// Look up fields without depending on definition spans when every
+    /// normalized name has root context. Only use these identifiers for
+    /// matching. Diagnostics must fetch the real span with `FieldDef::ident`.
+    pub fn field_lookup<'tcx>(&self, tcx: TyCtxt<'tcx>) -> impl Fn(&FieldDef) -> Ident + use<'tcx> {
+        let all_root = self.ctor.is_none()
+            && !self.fields.is_empty()
+            && tcx.fields_have_root_context(self.def_id);
+        move |field| {
+            if all_root {
+                Ident::with_dummy_span(field.name)
+            } else {
+                field.ident(tcx).normalize_to_macros_2_0()
+            }
+        }
+    }
+
     /// Computes the `Ident` of this variant by looking up the `Span`
     pub fn ident(&self, tcx: TyCtxt<'_>) -> Ident {
         Ident::new(self.name, tcx.def_ident_span(self.def_id).unwrap())
@@ -1788,8 +1804,10 @@ impl<'tcx> TyCtxt<'tcx> {
     }
 
     pub fn find_field_index(self, ident: Ident, variant: &VariantDef) -> Option<FieldIdx> {
+        let lookup = variant.field_lookup(self);
         variant.fields.iter_enumerated().find_map(|(i, field)| {
-            self.hygienic_eq(ident, field.ident(self), variant.def_id).then_some(i)
+            (ident.name == field.name && self.hygienic_eq(ident, lookup(field), variant.def_id))
+                .then_some(i)
         })
     }
 

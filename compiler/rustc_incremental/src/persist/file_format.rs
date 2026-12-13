@@ -55,7 +55,8 @@ const FILE_MAGIC: &[u8] = b"RSIC";
 // Layout fingerprints omit the seed carried to randomized parents.
 // Evaluation results distinguish proofs for static references.
 // Successful evaluations of these goals have a distinct dependency kind.
-const HEADER_FORMAT_VERSION: u16 = 61476;
+// Field-name hygiene has a separate dependency kind.
+const HEADER_FORMAT_VERSION: u16 = 61478;
 
 pub(crate) fn write_file_header(stream: &mut FileEncoder<'_>, sess: &Session) {
     stream.emit_raw_bytes(FILE_MAGIC);
