@@ -85,7 +85,8 @@ fn main() {
 
     // Cross the splitting threshold in one source module.
     let mut client = String::from(
-        "extern crate helper; pub fn string_len(s: &str) -> u32 { helper::plain(s.len() as u32) }\n",
+        "extern crate helper; \
+         pub fn string_len(s: &str) -> u32 { helper::plain(s.len() as u32) }\n",
     );
     for i in 0..2048 {
         writeln!(client, "pub fn f{i}() -> u32 {{ {i} }}").unwrap();
