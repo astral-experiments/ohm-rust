@@ -80,6 +80,15 @@ macro_rules! define_server {
             /// Recover the string value of a symbol, and invoke a callback with it.
             fn with_symbol_string(symbol: &Self::Symbol, f: impl FnOnce(&str));
 
+            /// Decode the token trees as the server appends them to the stream.
+            fn ts_concat_trees_iter(
+                &mut self,
+                base: Option<Self::TokenStream>,
+                trees: impl ExactSizeIterator<Item = TokenTree<Self::TokenStream, Self::Span, Self::Symbol>>,
+            ) -> Self::TokenStream {
+                self.ts_concat_trees(base, trees.collect())
+            }
+
             $(fn $method(&mut self, $($arg: $arg_ty),*) $(-> $ret_ty)?;)*
         }
     }
@@ -90,6 +99,22 @@ with_api!(define_server, Self::TokenStream, Self::Span, Self::Symbol);
 pub struct Dispatcher<S: Server> {
     handle_store: HandleStore<S>,
     server: S,
+}
+
+macro_rules! call_server {
+    (ts_concat_trees, $server:ident, $reader:ident, $store:ident, $base:ident: $ty:ty, $trees:ident: $vec:ty) => {{
+        let $base = <$ty>::decode(&mut $reader, $store).unmark();
+        // This is the ordinary Vec encoding, with no intermediate buffer on the server.
+        let len = usize::decode(&mut $reader, $store);
+        let $trees = (0..len).map(|_| {
+            <<$vec as IntoIterator>::Item>::decode(&mut $reader, $store).unmark()
+        });
+        $server.ts_concat_trees_iter($base, $trees)
+    }};
+    ($method:ident, $server:ident, $reader:ident, $store:ident, $($arg:ident: $ty:ty),*) => {{
+        $(let $arg = <$ty>::decode(&mut $reader, $store).unmark();)*
+        $server.$method($($arg),*)
+    }};
 }
 
 macro_rules! define_dispatcher {
@@ -104,8 +129,7 @@ macro_rules! define_dispatcher {
                 match ApiTags::decode(&mut reader, &mut ()) {
                     $(ApiTags::$method => {
                         let mut call_method = || {
-                            $(let $arg = <$arg_ty>::decode(&mut reader, handle_store).unmark();)*
-                            let r = server.$method($($arg),*);
+                            let r = call_server!($method, server, reader, handle_store, $($arg: $arg_ty),*);
                             $(let r: $ret_ty = Mark::mark(r);)?
                             r
                         };
