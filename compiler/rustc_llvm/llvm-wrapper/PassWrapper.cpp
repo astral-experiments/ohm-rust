@@ -829,14 +829,15 @@ extern "C" LLVMRustResult LLVMRustOptimize(
       importsMacroAPI(*TheModule)) {
     // The CGU owns this target machine through object emission. Optimize
     // both the IR and register allocation for repeated macro expansions.
-    OptLevel = OptimizationLevel::O1;
+    bool Shared = hasHostHelperFlag(*TheModule, "ohm.shared-macro-dependency");
+    OptLevel = Shared ? OptimizationLevel::O2 : OptimizationLevel::O1;
     // Request smaller functions without overriding the module's inlining
     // threshold. That keeps Ohm's early pass for small Rust wrappers active.
     for (Function &F : *TheModule)
-      if (!F.isDeclaration() && !F.hasFnAttribute(Attribute::OptimizeNone))
+      if (!Shared && !F.isDeclaration() && !F.hasFnAttribute(Attribute::OptimizeNone))
         F.addFnAttr(Attribute::OptimizeForSize);
-    TM->setOptLevel(CodeGenOptLevel::Less);
-    TM->setFastISel(true);
+    TM->setOptLevel(Shared ? CodeGenOptLevel::Default : CodeGenOptLevel::Less);
+    TM->setFastISel(!Shared);
   }
 
   auto PB = PassBuilder(TM, PTO, PGOOpt, &PIC);

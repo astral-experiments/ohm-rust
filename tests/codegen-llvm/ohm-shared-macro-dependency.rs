@@ -65,3 +65,19 @@ pub fn checked(x: u32, y: u32) -> u32 {
     debug_assert!(x != y);
     x + y
 }
+
+// Shared helpers can unroll short byte scans. The size-oriented pipeline
+// for explicit helpers keeps this loop.
+#[cfg(shared)]
+// shared-LABEL: define {{.*}}@scan(
+// shared-NOT: br
+// shared: ret i8
+// shared-NOT: optsize
+#[no_mangle]
+pub fn scan(input: &[u8; 8]) -> u8 {
+    let mut sum = 0u8;
+    for i in 0..8 {
+        sum = sum.wrapping_add(input[i]);
+    }
+    sum
+}
