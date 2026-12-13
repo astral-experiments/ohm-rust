@@ -368,6 +368,10 @@ provide! { tcx, def_id, other, cdata, cstore,
     associated_item_def_ids => {
         tcx.arena.alloc_from_iter(cdata.get_associated_item_or_field_def_ids(tcx, def_id.index))
     }
+    fields_have_root_context => {
+        cdata.get_associated_item_or_field_def_ids(tcx, def_id.index)
+            .all(|field| cdata.name_ctxt(tcx, field.index).is_some_and(|ctxt| ctxt.is_root()))
+    }
     associated_item => { cdata.get_associated_item(tcx, def_id.index) }
     inherent_impls => { cdata.get_inherent_implementations_for_type(tcx, def_id.index) }
     attrs_for_def => { tcx.arena.alloc_from_iter(cdata.get_item_attrs(tcx, def_id.index)) }

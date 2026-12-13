@@ -2147,10 +2147,11 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         };
 
         // Index the struct fields' types.
+        let lookup = variant.field_lookup(tcx);
         let field_map = variant
             .fields
             .iter_enumerated()
-            .map(|(i, field)| (field.ident(self.tcx).normalize_to_macros_2_0(), (i, field)))
+            .map(|(i, field)| (lookup(field), (i, field)))
             .collect::<FxHashMap<_, _>>();
 
         // Keep track of which fields have already appeared in the pattern.
@@ -2187,11 +2188,19 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             self.check_pat(field.pat, field_ty, pat_info);
         }
 
+        // Unmentioned fields only need definition spans for diagnostics.
+        if has_rest_pat
+            && inexistent_fields.is_empty()
+            && !adt.is_union()
+            && !variant.field_list_has_applicable_non_exhaustive()
+        {
+            return result;
+        }
         let mut unmentioned_fields = variant
             .fields
             .iter()
+            .filter(|field| !used_fields.contains_key(&lookup(field)))
             .map(|field| (field, field.ident(self.tcx).normalize_to_macros_2_0()))
-            .filter(|(_, ident)| !used_fields.contains_key(ident))
             .collect::<Vec<_>>();
 
         let inexistent_fields_err = if !inexistent_fields.is_empty()
