@@ -14,7 +14,28 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use handle::InternedStore;
 
+fn check_owned_handles() {
+    static STREAM: AtomicU32 = AtomicU32::new(1);
+    let mut owned = handle::OwnedStore::new(&STREAM);
+    let mut nested = handle::OwnedStore::new(&STREAM);
+    let first = owned.alloc(1);
+    let foreign = nested.alloc(2);
+
+    for n in 3..256 {
+        let h = owned.alloc(n);
+        assert_eq!(owned[h], n);
+        assert_eq!(owned.take(h), n);
+    }
+
+    assert_eq!(owned[first], 1);
+    assert!(catch_unwind(AssertUnwindSafe(|| owned.take(foreign))).is_err());
+    assert_eq!(nested.take(foreign), 2);
+    assert_eq!(owned.take(first), 1);
+    assert!(catch_unwind(AssertUnwindSafe(|| owned.take(first))).is_err());
+}
+
 fn main() {
+    check_owned_handles();
     static COUNTER: AtomicU32 = AtomicU32::new(10);
     let mut spans = InternedStore::new(&COUNTER);
     let mut other = InternedStore::new(&COUNTER);
