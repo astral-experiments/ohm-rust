@@ -19,7 +19,6 @@ use rustc_hir::definitions::{DefPathHashColumn, Definitions};
 use rustc_index::IndexVec;
 use rustc_lint_defs as lint;
 use rustc_lint_defs::builtin::UNUSED_CRATE_DEPENDENCIES;
-use rustc_middle::ty::data_structures::IndexSet;
 use rustc_middle::ty::{TyCtxt, TyCtxtFeed};
 use rustc_proc_macro::bridge::client::Client as ProcMacroClient;
 use rustc_session::Session;
@@ -70,7 +69,7 @@ pub struct CStore {
     /// This crate has a `#[alloc_error_handler]` item.
     has_alloc_error_handler: bool,
 
-    /// Loaded crates indexed by name and either their public or full dependency hash.
+    /// Loaded crates indexed by ASCII name and either their public or full dependency hash.
     crate_nums_by_hash: UnordMap<(Symbol, Svh), CrateNum>,
 
     /// Names that were used to load the crates via `extern crate` or paths.
@@ -256,9 +255,14 @@ impl CStore {
                 .and_modify(|existing| *existing = cmp::min(*existing, cnum))
                 .or_insert(cnum);
         };
-        register_hash(data.public_hash());
-        if data.private_hash() != data.public_hash() {
-            register_hash(data.private_hash());
+        // Dependency names must be ASCII. Check once at insertion so a hit
+        // never needs to look up the string or validate it again. An ASCII
+        // extern alias can still load metadata with a non-ASCII name.
+        if data.name().as_str().is_ascii() {
+            register_hash(data.public_hash());
+            if data.private_hash() != data.public_hash() {
+                register_hash(data.private_hash());
+            }
         }
         self.metas[cnum] = Some(Box::new(data));
     }
@@ -295,27 +299,34 @@ impl CStore {
         self.iter_crate_data().flat_map(move |(krate, data)| data.proc_macros_for_crate(tcx, krate))
     }
 
-    fn push_dependencies_in_postorder(&self, deps: &mut IndexSet<CrateNum>, cnum: CrateNum) {
-        if !deps.contains(&cnum) {
-            let cdata = self.get_crate_data(cnum);
-            for dep in cdata.dependencies() {
-                if dep != cnum {
-                    self.push_dependencies_in_postorder(deps, dep);
-                }
+    fn push_dependencies_in_postorder(
+        &self,
+        cnum: CrateNum,
+        visited: &mut IndexVec<CrateNum, bool>,
+        deps: &mut Vec<CrateNum>,
+    ) {
+        // Encoded dependency lists include the crate itself and transitive
+        // dependencies. Most entries have already been visited.
+        visited[cnum] = true;
+        for dep in self.get_crate_data(cnum).dependencies() {
+            if !visited[dep] {
+                self.push_dependencies_in_postorder(dep, visited, deps);
             }
-
-            deps.insert(cnum);
         }
+        deps.push(cnum);
     }
 
-    pub(crate) fn crate_dependencies_in_postorder(&self, cnum: CrateNum) -> IndexSet<CrateNum> {
-        let mut deps = IndexSet::default();
+    pub(crate) fn crate_dependencies_in_postorder(&self, cnum: CrateNum) -> Vec<CrateNum> {
+        let mut visited = IndexVec::from_elem(false, &self.metas);
+        let mut deps = Vec::with_capacity(self.metas.len());
         if cnum == LOCAL_CRATE {
             for (cnum, _) in self.iter_crate_data() {
-                self.push_dependencies_in_postorder(&mut deps, cnum);
+                if !visited[cnum] {
+                    self.push_dependencies_in_postorder(cnum, &mut visited, &mut deps);
+                }
             }
         } else {
-            self.push_dependencies_in_postorder(&mut deps, cnum);
+            self.push_dependencies_in_postorder(cnum, &mut visited, &mut deps);
         }
         deps
     }
@@ -619,12 +630,7 @@ impl CStore {
         let crate_root = metadata.get_root();
         let use_paths =
             tcx.uses_incremental_keys() && !tcx.sess.opts.unstable_opts.incremental_ignore_spans;
-        let (unhashed, paths, generic_export_positions) =
-            if use_paths || tcx.dep_graph.is_fully_enabled() {
-                metadata.get_root_with_incremental_tables()
-            } else {
-                (metadata.get_root_unhashed(), None, None)
-            };
+        let mut unhashed = metadata.get_root_unhashed();
         let host_hash = host_lib.as_ref().map(|lib| {
             let host_root = lib.metadata.get_crate_hashes();
             assert_eq!(
@@ -661,11 +667,18 @@ impl CStore {
             dep_root_for_errors,
             &crate_root,
             &metadata,
-            &unhashed.dep_extra_filenames,
+            &mut unhashed.dep_extra_filenames,
             cnum,
             dep_kind,
             private_dep,
         )?;
+
+        let (paths, generic_export_positions) = if use_paths || tcx.dep_graph.is_fully_enabled() {
+            unhashed.dep_extra_filenames.incremental_tables()
+        } else {
+            (None, None)
+        };
+        let extra_filename = unhashed.extra_filename;
 
         let raw_proc_macros = if crate_root.is_proc_macro_crate() {
             let temp_root;
@@ -695,7 +708,7 @@ impl CStore {
             &tcx.sess.target_tlib_path.dir,
             metadata,
             crate_root,
-            unhashed.extra_filename,
+            extra_filename,
             generic_export_positions,
             raw_proc_macros,
             cnum,
@@ -941,10 +954,12 @@ impl CStore {
         // duplicates by just using the first crate.
         let root_name = library.name;
         let root_hashes = library.metadata.get_crate_hashes();
-        // Registration indexes both hashes under the metadata name, even for
+        // Registration indexes both hashes under ASCII metadata names, even for
         // renamed externs. A miss rules out an exact match. On a hit keep the
         // ordered scan, since the index stores just one crate for each hash.
-        if self.existing_match(root_name, Some(root_hashes.private_hash)).is_none() {
+        if root_name.as_str().is_ascii()
+            && self.existing_match(root_name, Some(root_hashes.private_hash)).is_none()
+        {
             return Ok(Some(LoadResult::Loaded(library)));
         }
         let mut result = LoadResult::Loaded(library);
@@ -969,7 +984,7 @@ impl CStore {
         dep_root_for_errors: &CratePaths,
         crate_root: &CrateRoot,
         metadata: &MetadataBlob,
-        dep_extra_filenames: &crate::rmeta::DepExtraFilenames,
+        dep_extra_filenames: &mut crate::rmeta::DepExtraFilenames<'_>,
         krate: CrateNum,
         dep_kind: CrateDepKind,
         parent_is_private: bool,
@@ -997,7 +1012,9 @@ impl CStore {
         );
         let mut crate_num_map = CrateNumMap::with_capacity(1 + deps.len());
         crate_num_map.push(krate);
-        for (dep, dep_extra_filename) in deps.zip(dep_extra_filenames.iter().skip(1)) {
+        let _ = dep_extra_filenames.next();
+        for dep in deps {
+            let dep_extra_filename = dep_extra_filenames.next().unwrap();
             info!(
                 "resolving dep `{}`->`{}` hash: `{}` extra filename: `{}` private {}",
                 crate_root.name(),
@@ -1013,9 +1030,6 @@ impl CStore {
             // Metadata lists transitive dependencies as well as immediate ones.
             // On a hit only dependency kind and visibility can change.
             let cnum = if let Some(cnum) = self.existing_match(dep.name, Some(dep.hash)) {
-                if !dep.name.as_str().is_ascii() {
-                    return Err(CrateError::NonAsciiName(dep.name));
-                }
                 self.update_previous_crate(
                     tcx,
                     cnum,

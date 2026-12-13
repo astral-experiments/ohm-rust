@@ -119,4 +119,46 @@ fn main() {
         .extern_("b", "long/libb.rlib")
         .arg("-Ldependency=long")
         .run();
+
+    // With no implicit imports, all language items come from crates marked
+    // used through b. Reaching core by several routes must still mark it.
+    rfs::write(
+        "via_b.rs",
+        "#![feature(no_core)] #![no_core] extern crate b; pub fn f() -> u32 { b::g() }",
+    );
+    rustc()
+        .input("via_b.rs")
+        .crate_type("rlib")
+        .extern_("b", "long/libb.rlib")
+        .arg("-Ldependency=long")
+        .run();
+
+    // The loader sees two ASCII aliases for the same non-ASCII metadata name.
+    // They must name one crate, including for a macro's $crate references.
+    rfs::write(
+        "named.rs",
+        "pub struct S; #[macro_export] macro_rules! token { () => { $crate::S } }",
+    );
+    rustc().input("named.rs").crate_name("ñ").crate_type("rlib").output("libnamed.rlib").run();
+    rfs::write(
+        "aliases.rs",
+        "extern crate x; extern crate y; pub fn make() -> y::S { x::token!() }",
+    );
+    rustc()
+        .input("aliases.rs")
+        .crate_type("rlib")
+        .extern_("x", "libnamed.rlib")
+        .extern_("y", "libnamed.rlib")
+        .run();
+
+    // Even after x loads the crate, the same name requested transitively
+    // through aliases must trigger the usual diagnostic.
+    rfs::write("reject.rs", "extern crate x; extern crate aliases;");
+    rustc()
+        .input("reject.rs")
+        .crate_type("rlib")
+        .extern_("x", "libnamed.rlib")
+        .extern_("aliases", "libaliases.rlib")
+        .run_fail()
+        .assert_stderr_contains("cannot load a crate with a non-ascii name `ñ`");
 }

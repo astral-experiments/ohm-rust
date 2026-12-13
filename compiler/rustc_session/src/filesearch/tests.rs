@@ -8,7 +8,7 @@ fn search_path(kind: PathKind, dir: &Path) -> SearchPath {
 }
 
 fn candidates(search: &FileSearch, prefix: &str, suffix: &str, kind: PathKind) -> Vec<PathBuf> {
-    search.get_library_candidates(prefix, suffix, kind).map(|(_, path)| path).collect()
+    search.library_candidates(prefix, kind).with_suffix(suffix).map(|(_, path)| path).collect()
 }
 
 #[test]
@@ -81,4 +81,20 @@ fn filesearch_link_only_inventory_initializes_on_demand_once() {
     actual.retain(|p| p.parent() != Some(sysroot.dir.as_ref()));
     assert_eq!(actual, expected);
     assert_eq!(candidates(&search, "lib", ".rlib", PathKind::Dependency).len(), 3);
+}
+
+#[test]
+fn library_range_matches_multiple_suffixes_without_overlapping_the_prefix() {
+    let dir = TempDirBuilder::new().tempdir_in(env::temp_dir()).unwrap();
+    let dep = search_path(PathKind::Dependency, dir.path());
+    let sysroot = search_path(PathKind::All, &dir.path().join("missing-sysroot"));
+    let target = Target::expect_builtin(&TargetTuple::from_tuple("x86_64-unknown-linux-gnu"));
+    for file in ["libfoo-a.rlib", "libfoo-b.rmeta", "libbar-a.rmeta"] {
+        fs::write(dir.path().join(file), []).unwrap();
+    }
+    let search = FileSearch::new(&[dep], &sysroot, &target, true, false);
+    let range = search.library_candidates("libfoo-", PathKind::Dependency);
+    assert_eq!(range.with_suffix(".rlib").next(), Some(("a", dir.path().join("libfoo-a.rlib"))));
+    assert_eq!(range.with_suffix(".rmeta").next(), Some(("b", dir.path().join("libfoo-b.rmeta"))));
+    assert_eq!(range.with_suffix("-b.rmeta").next(), None);
 }
