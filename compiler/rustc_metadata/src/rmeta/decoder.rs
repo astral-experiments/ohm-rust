@@ -67,6 +67,51 @@ impl std::ops::Deref for MetadataBlob {
     }
 }
 
+/// The suffixes in the unhashed root are consumed in crate-number order.
+/// Borrow each string directly from metadata while resolving its dependency.
+pub(crate) struct DepExtraFilenames<'a> {
+    decoder: BlobDecodeContext<'a>,
+    remaining: usize,
+}
+
+impl DepExtraFilenames<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.remaining
+    }
+
+    #[inline]
+    pub(crate) fn next(&mut self) -> Option<&str> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(self.decoder.opaque.read_str())
+    }
+
+    /// Optional incremental tables follow the last suffix.
+    pub(crate) fn incremental_tables(
+        mut self,
+    ) -> (Option<rustc_hir::def_path_hash_map::ExternalDefPaths>, Option<NonZero<usize>>) {
+        use super::INCREMENTAL_PATHS;
+        use super::def_path_hash_map::{decode_bytes, decode_map};
+        // Registration normally consumed all entries. Metadata refresh and
+        // proc-macro registration can leave entries unread.
+        while self.next().is_some() {}
+        let mut d = self.decoder;
+        let blob = d.blob;
+        let paths = blob[d.opaque.position()..].starts_with(INCREMENTAL_PATHS).then(|| {
+            let _ = d.read_raw_bytes(INCREMENTAL_PATHS.len());
+            rustc_hir::def_path_hash_map::ExternalDefPaths {
+                id: StableCrateId::decode(&mut d),
+                hashes: decode_bytes(&mut d),
+                indices: decode_map(&mut d),
+            }
+        });
+        let offset = d.opaque.position();
+        let positions = blob[offset..]
+            .starts_with(GENERIC_EXPORT_INDEX)
+            .then(|| NonZero::new(offset + GENERIC_EXPORT_INDEX.len()).unwrap());
+        (paths, positions)
+    }
+}
+
 impl MetadataBlob {
     /// Runs the [`MemDecoder`] validation and if it passes, constructs a new [`MetadataBlob`].
     pub(crate) fn new(slice: OwnedSlice) -> Result<Self, ()> {
@@ -935,35 +980,12 @@ impl MetadataBlob {
         LazyValue::<CrateRoot>::from_position(pos).decode(self)
     }
 
-    pub(crate) fn get_root_unhashed(&self) -> CrateRootUnhashed {
-        let pos = self.unhashed_pos();
-        LazyValue::<CrateRootUnhashed>::from_position(pos).decode(self)
-    }
-
-    pub(crate) fn get_root_with_incremental_tables(
-        &self,
-    ) -> (
-        CrateRootUnhashed,
-        Option<rustc_hir::def_path_hash_map::ExternalDefPaths>,
-        Option<NonZero<usize>>,
-    ) {
-        use super::INCREMENTAL_PATHS;
-        use super::def_path_hash_map::{decode_bytes, decode_map};
-        let mut d = self.decoder(self.unhashed_pos().get());
-        let root = CrateRootUnhashed::decode(&mut d);
-        let paths = self[d.opaque.position()..].starts_with(INCREMENTAL_PATHS).then(|| {
-            let _ = d.read_raw_bytes(INCREMENTAL_PATHS.len());
-            rustc_hir::def_path_hash_map::ExternalDefPaths {
-                id: StableCrateId::decode(&mut d),
-                hashes: decode_bytes(&mut d),
-                indices: decode_map(&mut d),
-            }
-        });
-        let offset = d.opaque.position();
-        let positions = self[offset..]
-            .starts_with(GENERIC_EXPORT_INDEX)
-            .then(|| NonZero::new(offset + GENERIC_EXPORT_INDEX.len()).unwrap());
-        (root, paths, positions)
+    pub(crate) fn get_root_unhashed(&self) -> CrateRootUnhashed<'_> {
+        let mut decoder = self.decoder(self.unhashed_pos().get());
+        let extra_filename = decoder.read_str().to_owned();
+        let remaining = decoder.read_usize();
+        let dep_extra_filenames = DepExtraFilenames { decoder, remaining };
+        CrateRootUnhashed { extra_filename, dep_extra_filenames }
     }
 
     pub(crate) fn get_crate_hash(&self) -> Svh {
@@ -1046,8 +1068,8 @@ impl MetadataBlob {
                         root.dylib_dependency_formats.decode(self).collect::<Vec<_>>();
                     // `extra_filename` is stored outside the hashed root; see
                     // `CrateRootUnhashed::dep_extra_filenames`.
-                    let table = self.get_root_unhashed().dep_extra_filenames;
-                    let mut dep_extra_filenames = table.iter().skip(1);
+                    let mut dep_extra_filenames = self.get_root_unhashed().dep_extra_filenames;
+                    let _ = dep_extra_filenames.next();
                     for (i, dep) in root.crate_deps.decode(self).enumerate() {
                         let CrateDep { name, hash, host_hash, kind, is_private } = dep;
                         let number = i + 1;

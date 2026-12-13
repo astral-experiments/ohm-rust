@@ -1309,21 +1309,20 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
         hash
     }
 
-    fn encode_unhashed_crate_root(&mut self) -> LazyValue<CrateRootUnhashed> {
+    fn encode_unhashed_crate_root(&mut self) -> usize {
         // Indexed by dependency `CrateNum`, matching the numbering `encode_crate_deps` uses.
         // Slot 0 (`LOCAL_CRATE`) is filler; this crate's own value is `extra_filename`.
         let deps = if self.is_proc_macro { &[][..] } else { self.tcx.crates(()) };
-        let mut dep_extra_filenames = super::DepExtraFilenames::new(1 + deps.len());
-        dep_extra_filenames.push("");
-        for &cnum in deps {
-            assert_eq!(dep_extra_filenames.len(), cnum.as_usize());
-            dep_extra_filenames.push(self.tcx.extra_filename(cnum));
+        // Preserve the encoding of (String, IndexVec<CrateNum, String>).
+        let root = self.position();
+        self.emit_str(&self.tcx.sess.opts.cg.extra_filename);
+        self.emit_usize(1 + deps.len());
+        self.emit_str("");
+        for (i, &cnum) in deps.iter().enumerate() {
+            assert_eq!(i + 1, cnum.as_usize());
+            self.emit_str(self.tcx.extra_filename(cnum));
         }
 
-        let root = self.lazy(CrateRootUnhashed {
-            extra_filename: self.tcx.sess.opts.cg.extra_filename.clone(),
-            dep_extra_filenames,
-        });
         // Place these private tables after the unhashed root, where older readers
         // stop decoding. The consumer derives the effective layout seed from
         // the canonical path, which requires the default producer seed.
@@ -1350,7 +1349,7 @@ impl<'a, 'tcx, M: MetadataEncoder<'tcx>> EncodeContext<'a, 'tcx, M> {
     fn encode_crate_root<'h>(
         &mut self,
         hcx: &mut impl PublicApiHashState<'h>,
-    ) -> (LazyValue<CrateRoot>, LazyValue<CrateRootUnhashed>, CrateHashes) {
+    ) -> (LazyValue<CrateRoot>, usize, CrateHashes) {
         assert_eq!(M::HASH_PUBLIC_API, hcx.enabled());
 
         let tcx = self.tcx;
@@ -4533,7 +4532,7 @@ fn encode_crate_root<'tcx, 'h, M: MetadataEncoder<'tcx>>(
             ecx.opaque.file().metadata().unwrap().len(),
         );
 
-        (root.position.get(), unhashed.position.get(), crate_hashes.public_hash)
+        (root.position.get(), unhashed, crate_hashes.public_hash)
     });
 }
 
@@ -4643,7 +4642,8 @@ fn try_reuse_metadata_prefix(
     }
     let mut previous_root = metadata.get_root();
     let public_hash = metadata.get_crate_hashes().public_hash;
-    let (unhashed, _, export_positions) = metadata.get_root_with_incremental_tables();
+    let unhashed = metadata.get_root_unhashed();
+    let (_, export_positions) = unhashed.dep_extra_filenames.incremental_tables();
     if !previous_root.public_api_hash_opt_enabled
         || previous_root.source_map.len != manifest.source_files.len()
         || unhashed.extra_filename != tcx.sess.opts.cg.extra_filename
@@ -4798,7 +4798,7 @@ fn try_reuse_metadata_prefix(
         } else {
             replay.as_ref().map_or(public_hash, |hashes| hashes.public)
         };
-        (root.position.get(), unhashed.position.get(), public_hash)
+        (root.position.get(), unhashed, public_hash)
     });
     temporary_file
         .persist(path)
