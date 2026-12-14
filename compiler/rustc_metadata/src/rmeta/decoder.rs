@@ -1488,6 +1488,14 @@ impl CrateMetadata {
         )
     }
 
+    fn name_ctxt(&self, tcx: TyCtxt<'_>, id: DefIndex) -> Option<SyntaxContext> {
+        // The name's hygiene precedes the position and its SourceFile in the encoded span.
+        let span = self.root.tables.def_ident_span.get(self, id)?;
+        let mut decoder = (self, tcx).decoder(span.position.get());
+        decoder.set_lazy_state(LazyState::NodeStart(span.position));
+        Some(decoder.with_span_data(|d| d.span_tag_and_context().1).normalize_to_macros_2_0())
+    }
+
     fn get_adt_def<'tcx>(&self, tcx: TyCtxt<'tcx>, item_id: DefIndex) -> ty::AdtDef<'tcx> {
         let kind = self.def_kind(item_id);
         let did = self.local_def_id(item_id);
@@ -1752,13 +1760,7 @@ impl CrateMetadata {
 
         let name_ctxt = match kind {
             ty::AssocKind::Type { data: ty::AssocTypeData::Rpitit(_) } => SyntaxContext::root(),
-            _ => {
-                // The name's hygiene precedes the position and its SourceFile in the encoded span.
-                let span = self.root.tables.def_ident_span.get(self, id).unwrap();
-                let mut decoder = (self, tcx).decoder(span.position.get());
-                decoder.set_lazy_state(LazyState::NodeStart(span.position));
-                decoder.with_span_data(|d| d.span_tag_and_context().1).normalize_to_macros_2_0()
-            }
+            _ => self.name_ctxt(tcx, id).unwrap(),
         };
         ty::AssocItem { kind, def_id: self.local_def_id(id), container, name_ctxt }
     }

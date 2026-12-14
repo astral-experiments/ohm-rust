@@ -3129,6 +3129,12 @@ rustc_queries! {
         desc { "tracking monomorphization partitioning configuration" }
     }
 
+    /// Whether field lookup needs any definition-site hygiene beyond the field names.
+    query fields_have_root_context(key: DefId) -> bool {
+        desc { "checking hygiene of field names in `{}`", tcx.def_path_str(key) }
+        separate_provide_extern
+    }
+
     //-----------------------------------------------------------------------------
     // "Non-queries" are special dep kinds that are not queries.
     //-----------------------------------------------------------------------------

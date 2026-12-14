@@ -92,6 +92,7 @@ pub(crate) fn provide(providers: &mut Providers) {
         local_struct_variant,
         local_struct_field,
         local_named_field,
+        fields_have_root_context,
         fn_sig,
         impl_trait_header,
         impl_is_fully_generic_for_reflection,
@@ -1036,6 +1037,18 @@ fn lower_variant<'tcx>(
             || variant_did
                 .is_some_and(|variant_did| find_attr!(tcx, variant_did, NonExhaustive(..))),
     )
+}
+
+fn fields_have_root_context(tcx: TyCtxt<'_>, id: LocalDefId) -> bool {
+    let data = match tcx.hir_node_by_def_id(id) {
+        hir::Node::Item(hir::Item {
+            kind: hir::ItemKind::Struct(_, _, data) | hir::ItemKind::Union(_, _, data),
+            ..
+        }) => data,
+        hir::Node::Variant(variant) => &variant.data,
+        _ => return false,
+    };
+    data.fields().iter().all(|field| field.ident.span.ctxt().normalize_to_macros_2_0().is_root())
 }
 
 fn local_struct_field(tcx: TyCtxt<'_>, id: LocalDefId) -> ty::LocalStructField<'_> {
