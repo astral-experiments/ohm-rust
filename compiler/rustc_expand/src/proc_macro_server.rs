@@ -692,8 +692,16 @@ impl server::Server for Rustc<'_, '_> {
         base: Option<Self::TokenStream>,
         trees: Vec<TokenTree<Self::TokenStream, Self::Span, Self::Symbol>>,
     ) -> Self::TokenStream {
+        self.ts_concat_trees_iter(base, trees.into_iter())
+    }
+
+    fn ts_concat_trees_iter(
+        &mut self,
+        base: Option<Self::TokenStream>,
+        trees: impl ExactSizeIterator<Item = TokenTree<Self::TokenStream, Self::Span, Self::Symbol>>,
+    ) -> Self::TokenStream {
         let mut stream = base.unwrap_or_default();
-        let trees = trees.into_iter().map(|tree| (tree, &mut *self).to_internal());
+        let trees = trees.map(|tree| (tree, &mut *self).to_internal());
         stream.extend_trees_with_gluing(trees);
         stream
     }
