@@ -487,7 +487,7 @@ provide! { tcx, def_id, other, cdata, cstore,
     crate_name => { cdata.root.header.name }
     num_extern_def_ids => { cdata.num_def_ids() }
 
-    extra_filename => { tcx.arena.alloc_str(&cdata.unhashed.extra_filename) }
+    extra_filename => { tcx.arena.alloc_str(&cdata.extra_filename) }
 
     traits => { tcx.arena.alloc_from_iter(cdata.get_traits(tcx)) }
     trait_impls_in_crate => {

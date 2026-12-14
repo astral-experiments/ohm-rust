@@ -245,7 +245,7 @@ pub(crate) struct CrateMetadata {
     /// Whether consumers can cheaply track this input by its whole-crate hash.
     pub(super) forward_whole_crate_reads: bool,
     /// Crate-level metadata that is not in the SVH.
-    unhashed: CrateRootUnhashed,
+    extra_filename: String,
     /// Byte positions in this exact blob. Never retained in the incremental cache.
     generic_export_positions: Option<NonZero<usize>>,
     trait_impls: Vec<TraitGroup>,
@@ -966,10 +966,6 @@ impl MetadataBlob {
         (root, paths, positions)
     }
 
-    pub(crate) fn get_dep_extra_filenames(&self) -> IndexVec<CrateNum, String> {
-        self.get_root_unhashed().dep_extra_filenames
-    }
-
     pub(crate) fn get_crate_hash(&self) -> Svh {
         let bytes: [u8; CRATE_HASH_LEN] =
             self[CRATE_HASH_OFFSET..][..CRATE_HASH_LEN].try_into().unwrap();
@@ -1050,13 +1046,12 @@ impl MetadataBlob {
                         root.dylib_dependency_formats.decode(self).collect::<Vec<_>>();
                     // `extra_filename` is stored outside the hashed root; see
                     // `CrateRootUnhashed::dep_extra_filenames`.
-                    let dep_extra_filenames = self.get_dep_extra_filenames();
+                    let table = self.get_root_unhashed().dep_extra_filenames;
+                    let mut dep_extra_filenames = table.iter().skip(1);
                     for (i, dep) in root.crate_deps.decode(self).enumerate() {
                         let CrateDep { name, hash, host_hash, kind, is_private } = dep;
                         let number = i + 1;
-                        let extra_filename = dep_extra_filenames
-                            .get(CrateNum::new(number))
-                            .map_or("", |name| name.as_str());
+                        let extra_filename = dep_extra_filenames.next().unwrap_or("");
 
                         writeln!(
                             out,
@@ -2394,7 +2389,7 @@ impl CrateMetadata {
         sysroot_lib_dir: &std::path::Path,
         blob: MetadataBlob,
         root: CrateRoot,
-        unhashed: CrateRootUnhashed,
+        extra_filename: String,
         generic_export_positions: Option<NonZero<usize>>,
         raw_proc_macros: Option<&'static [ProcMacroClient]>,
         cnum: CrateNum,
@@ -2451,7 +2446,7 @@ impl CrateMetadata {
             source_map_import_info: (0..root.source_map.size()).map(|_| OnceLock::new()).collect(),
             blob,
             root,
-            unhashed,
+            extra_filename,
             generic_export_positions,
             trait_impls,
             incoherent_impls: Default::default(),

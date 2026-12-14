@@ -97,6 +97,7 @@ pub enum LoadedMacro {
 }
 
 pub(crate) struct Library {
+    pub name: Symbol,
     pub source: CrateSource,
     pub metadata: MetadataBlob,
 }
@@ -614,7 +615,7 @@ impl CStore {
         let _prof_timer =
             tcx.sess.prof.generic_activity_with_arg("metadata_register_crate", name.as_str());
 
-        let Library { source, metadata } = lib;
+        let Library { source, metadata, .. } = lib;
         let crate_root = metadata.get_root();
         let use_paths =
             tcx.uses_incremental_keys() && !tcx.sess.opts.unstable_opts.incremental_ignore_spans;
@@ -660,6 +661,7 @@ impl CStore {
             dep_root_for_errors,
             &crate_root,
             &metadata,
+            &unhashed.dep_extra_filenames,
             cnum,
             dep_kind,
             private_dep,
@@ -693,7 +695,7 @@ impl CStore {
             &tcx.sess.target_tlib_path.dir,
             metadata,
             crate_root,
-            unhashed,
+            unhashed.extra_filename,
             generic_export_positions,
             raw_proc_macros,
             cnum,
@@ -926,8 +928,14 @@ impl CStore {
         // against a hash, we could load a crate which has the same hash
         // as an already loaded crate. If this is the case prevent
         // duplicates by just using the first crate.
-        let root_name = library.metadata.get_root().name();
+        let root_name = library.name;
         let root_hashes = library.metadata.get_crate_hashes();
+        // Registration indexes both hashes under the metadata name, even for
+        // renamed externs. A miss rules out an exact match. On a hit keep the
+        // ordered scan, since the index stores just one crate for each hash.
+        if self.existing_match(root_name, Some(root_hashes.private_hash)).is_none() {
+            return Ok(Some(LoadResult::Loaded(library)));
+        }
         let mut result = LoadResult::Loaded(library);
         for (cnum, data) in self.iter_crate_data() {
             if data.name() == root_name
@@ -950,6 +958,7 @@ impl CStore {
         dep_root_for_errors: &CratePaths,
         crate_root: &CrateRoot,
         metadata: &MetadataBlob,
+        dep_extra_filenames: &crate::rmeta::DepExtraFilenames,
         krate: CrateNum,
         dep_kind: CrateDepKind,
         parent_is_private: bool,
@@ -970,7 +979,6 @@ impl CStore {
         // Encoded outside the hashed crate root; see `CrateRootUnhashed::dep_extra_filenames`.
         // Holds one entry per dep after the unused `LOCAL_CRATE` slot, so it lines up with `deps`
         // once that slot is skipped.
-        let dep_extra_filenames = metadata.get_dep_extra_filenames();
         assert_eq!(
             dep_extra_filenames.len(),
             deps.len() + 1,
@@ -978,9 +986,7 @@ impl CStore {
         );
         let mut crate_num_map = CrateNumMap::with_capacity(1 + deps.len());
         crate_num_map.push(krate);
-        for (dep, dep_extra_filename) in
-            deps.zip(dep_extra_filenames.iter().skip(1).map(String::as_str))
-        {
+        for (dep, dep_extra_filename) in deps.zip(dep_extra_filenames.iter().skip(1)) {
             info!(
                 "resolving dep `{}`->`{}` hash: `{}` extra filename: `{}` private {}",
                 crate_root.name(),
