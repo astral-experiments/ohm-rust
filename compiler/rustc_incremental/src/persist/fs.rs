@@ -314,6 +314,48 @@ pub(super) fn sibling_sessions(
     })
 }
 
+/// A scheduling hint before the frontend thread pool and Session exist.
+/// Look for a recent check in the same family of Cargo metadata salts as
+/// `sibling_sessions`. The actual incremental load still locks and validates
+/// the selected graph. Neither correctness nor cache eligibility depends on this hint.
+pub fn has_small_ohm_check(root: &Path, name: &str) -> bool {
+    let Ok(entries) = root.read_dir() else { return false };
+    let prefix = format!("{name}-");
+    let mut found = false;
+    let mut buckets = 0;
+    for (i, entry) in entries.enumerate() {
+        if i >= 512 {
+            return false;
+        }
+        let Ok(entry) = entry else { return false };
+        if !entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes())
+            || !entry.file_type().is_ok_and(|ty| ty.is_dir())
+        {
+            continue;
+        }
+        buckets += 1;
+        if buckets > 8 {
+            return false;
+        }
+        let Ok(mut sessions) = entry.path().read_dir() else { return false };
+        let session =
+            find_source_directory_in_iter(sessions.by_ref().take(16).flatten().filter_map(
+                |entry| entry.file_type().is_ok_and(|ty| ty.is_dir()).then(|| entry.path()),
+            ));
+        if sessions.next().is_some() {
+            return false;
+        }
+        let Some(session) = session else { continue };
+        let Ok(graph) = std_fs::symlink_metadata(session.join(CHECK_DEP_GRAPH)) else { continue };
+        // Preserve parallelism if any plausible candidate is large.
+        if !graph.is_file() || !(1..=32 * 1024 * 1024).contains(&graph.len()) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
 /// This function finalizes and thus 'publishes' the session directory by
 /// renaming it to `s-{timestamp}-{svh}` and releasing the file lock.
 /// This must not be called if there have been any compilation errors.

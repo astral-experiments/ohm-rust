@@ -263,6 +263,11 @@ jobs:
           tests/ui/sized/reject-unsized-fn-params.rs
           tests/incremental/region-scope-parents.rs
 
+      - name: Check warm frontend scheduling
+        run: >-
+          python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
+          --set rust.lto=off test --stage 1 compiler/rustc_incremental --test-args small_ohm_check_
+
       - name: Check crate filename searches
         run: >-
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
