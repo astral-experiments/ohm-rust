@@ -3,6 +3,7 @@
 
 use std::fmt::Write;
 
+use run_make_support::object::read::archive::ArchiveFile;
 use run_make_support::{rfs, run, rustc};
 
 fn compile(out: &str, limit: usize) -> Vec<String> {
@@ -41,6 +42,26 @@ fn definition<'a>(modules: &'a [String], name: &str) -> (usize, &'a str) {
     panic!("missing definition of {name}");
 }
 
+// Asking for LLVM IR changes the default codegen unit count. Inspect
+// the rlib instead, with the options used for shared dependencies.
+fn shared_units(name: &str, out: &str, extra: &[&str]) -> usize {
+    rfs::create_dir(out);
+    rustc()
+        .input(format!("{name}.rs"))
+        .crate_type("rlib")
+        .arg("-Zohm-shared-stages")
+        .arg("-Zpublic-api-hash")
+        .arg("-Zohm-check-relink-inputs")
+        .arg("-Cdebuginfo=line-tables-only")
+        .arg("-Cembed-bitcode=no")
+        .args(extra)
+        .out_dir(out)
+        .run();
+    let bytes = rfs::read(format!("{out}/lib{name}.rlib"));
+    let lib = ArchiveFile::parse(bytes.as_slice()).unwrap();
+    lib.members().filter(|m| m.as_ref().unwrap().name().ends_with(b".rcgu.o")).count()
+}
+
 fn main() {
     let mut source = String::from(
         r#"
@@ -63,10 +84,16 @@ fn main() {
     assert_eq!(compile("small", 2).len(), 1);
 
     // Cross the splitting threshold in one source module.
+    let mut client = String::from(
+        "extern crate helper; \
+         pub fn string_len(s: &str) -> u32 { helper::plain(s.len() as u32) }\n",
+    );
     for i in 0..2048 {
+        writeln!(client, "pub fn f{i}() -> u32 {{ {i} }}").unwrap();
         writeln!(source, "pub fn f{i}() -> u32 {{ {i} }}").unwrap();
     }
     rfs::write("helper.rs", source);
+    rfs::write("client.rs", client);
     assert_eq!(compile("single", 1).len(), 1);
 
     let modules = compile("split", 2);
@@ -77,6 +104,15 @@ fn main() {
     assert_eq!(text, definition(&modules, "@shared(").0);
     assert!(text_attrs.contains("optsize"), "{text_attrs}");
     assert!(!plain_attrs.contains("optsize"), "{plain_attrs}");
+
+    assert_eq!(shared_units("helper", "auto", &[]), 2);
+    assert_eq!(shared_units("helper", "explicit", &["-Ccodegen-units=1"]), 1);
+    assert_eq!(shared_units("helper", "asan", &["-Zsanitizer=address"]), 1);
+    assert_eq!(shared_units("helper", "profile", &["-Zdebuginfo-for-profiling"]), 1);
+
+    // The full dependency graph of the client includes proc_macro. Its text
+    // processing alone must not trigger the token-specific partitioning.
+    assert_eq!(shared_units("client", "indirect", &["--extern", "helper=auto/libhelper.rlib"]), 1);
 
     // The call from plain crosses CGUs. Overflow checks must survive optimization.
     rfs::write(
@@ -89,6 +125,8 @@ fn main() {
         }
         "#,
     );
-    rustc().input("main.rs").extern_("helper", "split/libhelper.rlib").run();
-    run("main");
+    for helper in ["split/libhelper.rlib", "auto/libhelper.rlib"] {
+        rustc().input("main.rs").extern_("helper", helper).run();
+        run("main");
+    }
 }
