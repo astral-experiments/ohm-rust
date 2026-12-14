@@ -60,35 +60,16 @@ impl FileSearch {
             .chain(maybe_tlib.into_iter())
     }
 
-    /// Return files from the search dirs of this filesearch that match the given `prefix` and
-    /// `suffix` and have the given `kind`.
-    ///
-    /// Note that this function only searches files that match lib/staticlib/dlllib prefixes, not
-    /// all files from the search paths!
-    /// Access `search_paths` directly if you want to scan all files within them.
-    pub fn get_library_candidates<'b>(
-        &'b self,
-        prefix: &'b str,
-        suffix: &'b str,
-        kind: PathKind,
-    ) -> impl Iterator<Item = (&'b str, PathBuf)> {
+    /// Locate the sorted range with this filename prefix. The caller can
+    /// search that range for several artifact kinds without repeating the
+    /// binary searches over the complete file inventory.
+    pub fn library_candidates(&self, prefix: &str, kind: PathKind) -> LibraryCandidates<'_> {
         let exclude_sysroot = kind.matches(PathKind::Crate) && !self.use_implicit_sysroot_deps;
         let files = self.files();
-
-        // The indices are clipped to have only a single iterator returned from this function, to
-        // avoid allocating it.
-        let start = files.partition_point(|v| *v.filename < *prefix).min(files.len());
-        let end = files[start..].partition_point(|v| v.filename.starts_with(prefix));
-        let prefixed_items = &files[start..][..end];
-
-        prefixed_items
-            .into_iter()
-            .filter(move |c| {
-                c.kind.matches(kind)
-                    && !(exclude_sysroot && c.from_sysroot)
-                    && c.filename.ends_with(suffix)
-            })
-            .map(|c| (&c.filename[prefix.len()..c.filename.len() - suffix.len()], c.path()))
+        let start = files.partition_point(|v| *v.filename < *prefix);
+        let tail = &files[start..];
+        let end = tail.partition_point(|v| v.filename.starts_with(prefix));
+        LibraryCandidates { files: &tail[..end], prefix_len: prefix.len(), kind, exclude_sysroot }
     }
 
     pub fn new(
@@ -178,6 +159,27 @@ struct FileSearchCandidate {
     kind: PathKind,
     /// Was this file added through the target sysroot?
     from_sysroot: bool,
+}
+
+/// A view of a library search. Paths are constructed only on a suffix match.
+#[derive(Clone, Copy)]
+pub struct LibraryCandidates<'a> {
+    files: &'a [FileSearchCandidate],
+    prefix_len: usize,
+    kind: PathKind,
+    exclude_sysroot: bool,
+}
+
+impl<'a> LibraryCandidates<'a> {
+    pub fn with_suffix(self, suffix: &str) -> impl Iterator<Item = (&'a str, PathBuf)> {
+        self.files.iter().filter_map(move |file| {
+            if !file.kind.matches(self.kind) || (self.exclude_sysroot && file.from_sysroot) {
+                return None;
+            }
+            let hash = file.filename[self.prefix_len..].strip_suffix(suffix)?;
+            Some((hash, file.path()))
+        })
+    }
 }
 
 impl FileSearchCandidate {
