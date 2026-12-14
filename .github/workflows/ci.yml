@@ -338,6 +338,7 @@ jobs:
           tests/incremental/typed-body-uses.rs
           tests/incremental/body-uses-signature.rs
           tests/incremental/implicit-trait-bound-span.rs
+          tests/incremental/field-hygiene-lookup.rs
           tests/ui/proc-macro/bridge-span-handle-interleaving.rs
           tests/ui/proc-macro/stream-trees.rs
           tests/ui/sized-hierarchy/overflow.rs
