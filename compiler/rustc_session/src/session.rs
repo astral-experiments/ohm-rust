@@ -1243,6 +1243,18 @@ impl Session {
             && self.opts.optimize == config::OptLevel::Less
     }
 
+    /// Keep related instances together when splitting incremental LLVM units.
+    /// Explicit partitioning choices continue to use their existing placement.
+    pub fn ohm_group_incremental_instances(&self) -> bool {
+        self.ohm_wide_cgu_default()
+            && self.opts.debuginfo == config::DebugInfo::LineTablesOnly
+            && self.opts.unstable_opts.ohm_split_large_cgus
+            && self.opts.unstable_opts.ohm_cgu_split_limit.is_none()
+            && self.opts.unstable_opts.codegen_backend.is_none()
+            && self.opts.cli_forced_codegen_units.is_none()
+            && self.target.default_codegen_units.is_none()
+    }
+
     /// Returns the number of codegen units that should be used for this
     /// compilation
     pub fn codegen_units(&self) -> CodegenUnits {
@@ -1259,7 +1271,13 @@ impl Session {
         if self.ohm_wide_cgu_default() {
             // Give each bucket one additional hash bit. A change to one source
             // module requires reoptimizing every module that shares its bucket.
-            return CodegenUnits::Default(512);
+            // Reserve room for splitting when source modules alone nearly fill
+            // the ordinary budget. Smaller crates retain their split budget.
+            return CodegenUnits::Default(if self.ohm_group_incremental_instances() {
+                1024
+            } else {
+                512
+            });
         }
         if self.opts.incremental.is_some() {
             return CodegenUnits::Default(256);

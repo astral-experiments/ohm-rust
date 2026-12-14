@@ -1,0 +1,106 @@
+//@ only-x86_64-unknown-linux-gnu
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use run_make_support::{rfs, rustc};
+
+fn fixture() {
+    // 507 small modules, one large module, the root, a volatile unit and a fallback.
+    // The unsplit crate fits below 512. Splitting the large module crosses that budget.
+    let mut src = String::new();
+    for i in 0..507 {
+        writeln!(src, "pub mod tiny{i} {{ pub fn root() -> u64 {{ {i} }} }}").unwrap();
+    }
+    src.push_str("pub mod home { pub struct Token; }\n");
+    src.push_str("pub fn make() -> home::Token { aux::identity(home::Token) }\n");
+    rfs::write("aux.rs", "#[inline(never)] pub fn identity<T>(x: T) -> T { x }");
+    rustc().input("aux.rs").crate_type("rlib").run();
+
+    // Three more modules bring the ordinary placement to exactly 512 units.
+    // Moving each identity instance to its local type would require three extra slots.
+    let mut small = src.clone();
+    for i in 0..3 {
+        writeln!(small, "pub mod m{i} {{ pub struct T; pub fn f() -> T {{ aux::identity(T) }} }}")
+            .unwrap();
+    }
+    rfs::write("fixture.rs", small);
+    let ordinary = compile("small", &[]);
+    assert_eq!(units(&ordinary), 512);
+    assert!(ordinary[GENERIC].starts_with("aux."));
+    assert_eq!(ordinary, compile("small", &["-Ccodegen-units=512"]));
+
+    src.push_str("pub mod big {\n");
+    for i in 0..64 {
+        writeln!(src, "#[inline(never)] fn leaf{i}(x: u64) -> u64 {{ x }}").unwrap();
+        writeln!(src, "pub struct Owner{i}(u64); impl Drop for Owner{i} {{").unwrap();
+        src.push_str("fn drop(&mut self) {\n");
+        src.push_str(&"self.0 = self.0.wrapping_mul(257).wrapping_add(3);\n".repeat(256));
+        writeln!(src, "}} }} impl Owner{i} {{").unwrap();
+        src.push_str("pub fn a(mut x: u64) -> u64 {\n");
+        src.push_str(&"x = x.wrapping_mul(257).wrapping_add(3);\n".repeat(320));
+        writeln!(src, "x }} pub fn b(x: u64) -> u64 {{ leaf{i}(x) }} }}").unwrap();
+    }
+    src.push_str("}\n");
+    rfs::write("fixture.rs", src);
+}
+
+fn compile(case: &str, args: &[&str]) -> BTreeMap<String, String> {
+    let listing = rustc()
+        .input("fixture.rs")
+        .edition("2024")
+        .crate_type("rlib")
+        .opt_level("1")
+        .extern_("aux", "libaux.rlib")
+        .incremental(case)
+        .args(["-Cdebuginfo=line-tables-only", "-Clto=off", "-Zohm-stable-cgu-merging"])
+        .args(["-Zhuman-readable-cgu-names", "-Zprint-mono-items"])
+        .args(args)
+        .env("RUSTC_FORCE_RUSTC_VERSION", case)
+        .run()
+        .stdout_utf8();
+    listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("MONO_ITEM fn ")?.split_once(" @@ "))
+        .map(|(name, units)| (name.to_owned(), units.split_once('[').unwrap().0.to_owned()))
+        .collect()
+}
+
+fn units(items: &BTreeMap<String, String>) -> usize {
+    items.values().collect::<BTreeSet<_>>().len()
+}
+
+const GENERIC: &str = "aux::identity::<home::Token>";
+
+fn shards(items: &BTreeMap<String, String>) -> [usize; 64] {
+    assert!(units(items) > 512);
+    assert!(items[GENERIC].ends_with("-home.volatile"));
+    std::array::from_fn(|i| {
+        let drop = &items[&format!("<big::Owner{i} as std::ops::Drop>::drop")];
+        assert!(drop.ends_with("-fallback.cgu"), "{drop}");
+        let owner = &items[&format!("big::Owner{i}::a")];
+        assert_eq!(owner, &items[&format!("big::Owner{i}::b")]);
+        assert_eq!(owner, &items[&format!("big::leaf{i}")]);
+        owner.rsplit_once("-ohm-split-").unwrap().1.parse().unwrap()
+    })
+}
+
+fn main() {
+    fixture();
+    let before = compile("before", &[]);
+    let after = compile("after", &[]);
+    // The compiler identity changes the unit name but must leave each owner on its shard.
+    assert_ne!(before["make"], after["make"]);
+    assert_eq!(shards(&before), shards(&after));
+
+    let off = compile("off", &["-Zohm-split-large-cgus=no"]);
+    assert!(units(&off) < 512);
+    assert!(!off.values().any(|unit| unit.contains("-ohm-split-")));
+    let limited = compile("limited", &["-Zohm-cgu-split-limit=2"]);
+    let explicit = compile("explicit", &["-Ccodegen-units=512"]);
+    assert_eq!(units(&limited), units(&off) + 1);
+    assert!(units(&explicit) <= 512);
+    for items in [&off, &limited, &explicit] {
+        assert!(items[GENERIC].starts_with("aux."), "{}", items[GENERIC]);
+    }
+}

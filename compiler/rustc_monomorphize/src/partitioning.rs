@@ -136,6 +136,7 @@ struct PartitioningCx<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     usage_map: &'a UsageMap<'tcx>,
     local_copies: UnordSet<MonoItem<'tcx>>,
+    group_instances: bool,
 }
 
 struct PlacedMonoItems<'tcx> {
@@ -143,6 +144,10 @@ struct PlacedMonoItems<'tcx> {
     codegen_units: Vec<CodegenUnit<'tcx>>,
 
     internalization_candidates: UnordSet<MonoItem<'tcx>>,
+
+    // A reference to a unit-local symbol can break if either end changes
+    // units. Keep the entire crate's placement, merge and split policy.
+    requires_ordinary_placement: bool,
 }
 
 // The output CGUs are sorted by name.
@@ -161,18 +166,29 @@ where
         .clone()
         .filter(|item| item.instantiation_mode(tcx) == InstantiationMode::LocalCopy)
         .collect();
-    let cx = &PartitioningCx { tcx, usage_map, local_copies };
+    let mut cx = PartitioningCx { tcx, usage_map, local_copies, group_instances: false };
 
     // Place all mono items into a codegen unit. `place_mono_items` is
     // responsible for initializing the CGU size estimates.
-    let PlacedMonoItems { mut codegen_units, internalization_candidates } = {
+    let PlacedMonoItems { mut codegen_units, internalization_candidates, .. } = {
         let _prof_timer = tcx.prof.generic_activity("cgu_partitioning_place_items");
-        let placed = place_mono_items(cx, mono_items);
+        // Measure the ordinary placement first. Moving upstream instances to local
+        // types can itself change the number and size of the units we would split.
+        let mut placed = place_mono_items(&cx, mono_items.clone());
+        if tcx.sess.ohm_group_incremental_instances()
+            && !placed.requires_ordinary_placement
+            && exceeds_ordinary_budget(&placed.codegen_units)
+        {
+            drop(placed);
+            cx.group_instances = true;
+            placed = place_mono_items(&cx, mono_items);
+        }
 
         debug_dump(tcx, "PLACE", &placed.codegen_units);
 
         placed
     };
+    let cx = &cx;
 
     // Merge until we don't exceed the max CGU count.
     // `merge_codegen_units` is responsible for updating the CGU size
@@ -244,6 +260,7 @@ where
     let is_incremental_build = cx.tcx.sess.opts.incremental.is_some();
     let place_by_user = place_by_user(cx.tcx);
     let mut internalization_candidates = UnordSet::default();
+    let mut requires_ordinary_placement = false;
 
     // Determine if monomorphizations instantiated in this crate will be made
     // available to downstream crates. This depends on whether we are in
@@ -267,7 +284,7 @@ where
         let characteristic_def_id = if place_by_user {
             caller_local_def_id(cx, mono_item)
         } else {
-            characteristic_def_id_of_mono_item(cx.tcx, mono_item)
+            characteristic_def_id_of_mono_item(cx, mono_item)
         };
         // When specializations follow a local definition, editing that definition
         // often changes both. Keep them in the same unit.
@@ -292,11 +309,13 @@ where
             cgu
         });
 
+        requires_ordinary_placement |= matches!(mono_item, MonoItem::GlobalAsm(_));
         let mut can_be_internalized = true;
         let (linkage, visibility) = mono_item_linkage_and_visibility(
             cx.tcx,
             &mono_item,
             &mut can_be_internalized,
+            &mut requires_ordinary_placement,
             can_export_generics,
             always_export_generics,
         );
@@ -338,7 +357,7 @@ where
         cgu.compute_size_estimate();
     }
 
-    PlacedMonoItems { codegen_units, internalization_candidates }
+    PlacedMonoItems { codegen_units, internalization_candidates, requires_ordinary_placement }
 }
 
 /// Insert each private copy once in depth-first order. A copy already in
@@ -377,22 +396,69 @@ fn place_inlined<'tcx>(
     }
 }
 
+const ORDINARY_BUDGET: usize = 512;
+const TARGET_SIZE: usize = 16_384;
+const DEFAULT_LIMIT: usize = 8;
+
+/// Estimate how many slots the ordinary size splits would request before
+/// merging. A unit with only one root cannot use any extra slots.
+fn exceeds_ordinary_budget(cgus: &[CodegenUnit<'_>]) -> bool {
+    let mut demand = cgus.len();
+    if demand > ORDINARY_BUDGET {
+        return true;
+    }
+    for cgu in cgus {
+        let size = cgu.size_estimate();
+        if size < 2 * TARGET_SIZE || !can_split_codegen_unit(cgu) {
+            continue;
+        }
+        let count = size.div_ceil(TARGET_SIZE).next_power_of_two().min(DEFAULT_LIMIT);
+        let roots = cgu.items().values().filter(|data| !data.inlined).take(count).count();
+        demand += roots.saturating_sub(1);
+        if demand > ORDINARY_BUDGET {
+            return true;
+        }
+    }
+    false
+}
+
+fn cgu_budget(tcx: TyCtxt<'_>, grouped: bool) -> usize {
+    if !grouped && tcx.sess.ohm_group_incremental_instances() {
+        ORDINARY_BUDGET
+    } else {
+        tcx.sess.codegen_units().as_usize()
+    }
+}
+
 fn split_large_codegen_units<'tcx>(
     cx: &PartitioningCx<'_, 'tcx>,
     codegen_units: &mut Vec<CodegenUnit<'tcx>>,
 ) {
-    const TARGET_SIZE: usize = 16_384;
-    let split_limit =
-        cx.tcx.sess.opts.unstable_opts.ohm_cgu_split_limit.map_or(8, |limit| limit.get());
-    // Splitting only spends unused slots from the existing CGU budget.
-    let mut remaining = cx.tcx.sess.codegen_units().as_usize() - codegen_units.len();
+    let sess = cx.tcx.sess;
+    let clustered = cx.group_instances;
+    let budget = cgu_budget(cx.tcx, clustered);
+    let split_limit = sess
+        .opts
+        .unstable_opts
+        .ohm_cgu_split_limit
+        .map_or(if clustered { 32 } else { DEFAULT_LIMIT }, |limit| limit.get());
+    let mut remaining = budget - codegen_units.len();
     let mut size_shards = Vec::new();
     let place_by_user = place_by_user(cx.tcx);
     let mut owner_hashes = UnordMap::default();
     codegen_units.sort_by(|a, b| a.partition_key().as_str().cmp(b.partition_key().as_str()));
     for source in std::mem::take(codegen_units) {
+        // Keep the destructor and shim unit together for inlining and alias
+        // folding. Spend the finer split budget on volatile specializations.
+        let key = source.partition_key();
+        let target_size = if clustered && key.as_str().ends_with(".volatile") {
+            TARGET_SIZE / 2
+        } else {
+            TARGET_SIZE
+        };
         if remaining == 0
-            || source.size_estimate() < 2 * TARGET_SIZE
+            || (clustered && key.as_str().ends_with("-fallback.cgu"))
+            || source.size_estimate() < 2 * target_size
             || !can_split_codegen_unit(&source)
         {
             codegen_units.push(source);
@@ -402,7 +468,7 @@ fn split_large_codegen_units<'tcx>(
         let roots: Vec<_> = source.items().iter().filter(|(_, data)| !data.inlined).collect();
         let count = source
             .size_estimate()
-            .div_ceil(TARGET_SIZE)
+            .div_ceil(target_size)
             .next_power_of_two()
             .min(split_limit)
             .min(remaining + 1)
@@ -421,13 +487,20 @@ fn split_large_codegen_units<'tcx>(
             .collect();
 
         for (&item, &data) in roots {
-            let hash = if place_by_user {
+            let owner = if clustered {
+                split_owner(cx, &source, item)
+            } else if place_by_user {
                 // Keep instances with the same owner together, including closures
                 // in the enclosing body. Hash its path once per partitioning pass.
                 let mut owner = caller_local_def_id(cx, item).unwrap_or_else(|| item.def_id());
                 while cx.tcx.def_kind(owner) == DefKind::Closure {
                     owner = cx.tcx.parent(owner);
                 }
+                Some(owner)
+            } else {
+                None
+            };
+            let hash = if let Some(owner) = owner {
                 *owner_hashes.entry(owner).or_insert_with(|| {
                     let mut hasher = StableHasher::new();
                     cx.tcx.def_path(owner).to_string_no_crate_verbose().hash(&mut hasher);
@@ -465,6 +538,46 @@ fn split_large_codegen_units<'tcx>(
         split_derived_impls(cx, codegen_units, unsplit, remaining, split_limit);
     }
     codegen_units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+}
+
+/// Follow a private chain of callers in this unit so a helper can still be
+/// optimized with its caller. Bound the walk for cycles and deep chains.
+/// Methods in an impl and instances over the same local type often change
+/// together. Use that shared definition when choosing their shard.
+fn split_owner<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    source: &CodegenUnit<'tcx>,
+    mut item: MonoItem<'tcx>,
+) -> Option<DefId> {
+    for _ in 0..16 {
+        let [user] = cx.usage_map.get_user_items(item) else { break };
+        if !source.items().contains_key(user) || *user == item {
+            break;
+        }
+        item = *user;
+    }
+    let MonoItem::Fn(instance) = item else { return None };
+    if let InstanceKind::Item(id) = instance.def
+        && id.is_local()
+    {
+        if let Some((parent, DefKind::Impl { .. })) = cx.tcx.assoc_parent(id) {
+            return Some(parent);
+        }
+        return Some(id);
+    }
+    instance.args.iter().flat_map(|argument| argument.walk()).find_map(|argument| {
+        let ty::GenericArgKind::Type(ty) = argument.kind() else { return None };
+        let id = match *ty.kind() {
+            ty::Adt(def, _) => def.did(),
+            ty::FnDef(id, _)
+            | ty::Closure(id, _)
+            | ty::CoroutineClosure(id, _)
+            | ty::Coroutine(id, _)
+            | ty::CoroutineWitness(id, _) => id,
+            _ => return None,
+        };
+        id.is_local().then_some(id)
+    })
 }
 
 fn can_split_codegen_unit(cgu: &CodegenUnit<'_>) -> bool {
@@ -669,7 +782,7 @@ fn split_derived_impls<'tcx>(
         }
     }
 
-    let average = root_size.div_ceil(cx.tcx.sess.codegen_units().as_usize());
+    let average = root_size.div_ceil(cgus.len() + remaining);
     groups.retain(|group| group.size >= average && group.size != 0);
     groups.sort_by_cached_key(|group| {
         (
@@ -756,7 +869,7 @@ fn merge_codegen_units<'tcx>(
     // then at least one of the biggest N will have to grow. codegen_units[N-1]
     // is the smallest of those, and so has the most room to grow.
     let macro_helper = group_macro_helper(cx.tcx);
-    let max_codegen_units = if macro_helper { 1 } else { cx.tcx.sess.codegen_units().as_usize() };
+    let max_codegen_units = if macro_helper { 1 } else { cgu_budget(cx.tcx, cx.group_instances) };
     if cx.tcx.sess.opts.incremental.is_some()
         && cx.tcx.sess.opts.unstable_opts.ohm_stable_cgu_merging
         && codegen_units.len() > max_codegen_units
@@ -1150,7 +1263,7 @@ fn caller_local_def_id<'tcx>(cx: &PartitioningCx<'_, 'tcx>, item: MonoItem<'tcx>
     // caller. Keep instances without a local body in their ordinary modules, so
     // editing one library function can reuse the objects containing its callers.
     if cx.tcx.crate_types() == [CrateType::Executable] {
-        return characteristic_def_id_of_mono_item(cx.tcx, item);
+        return characteristic_def_id_of_mono_item(cx, item);
     }
 
     // A body edit can add or remove a chain of upstream instantiations.
@@ -1168,13 +1281,14 @@ fn caller_local_def_id<'tcx>(cx: &PartitioningCx<'_, 'tcx>, item: MonoItem<'tcx>
     {
         return Some(def_id);
     }
-    characteristic_def_id_of_mono_item(cx.tcx, owner)
+    characteristic_def_id_of_mono_item(cx, owner)
 }
 
 fn characteristic_def_id_of_mono_item<'tcx>(
-    tcx: TyCtxt<'tcx>,
+    cx: &PartitioningCx<'_, 'tcx>,
     mono_item: MonoItem<'tcx>,
 ) -> Option<DefId> {
+    let tcx = cx.tcx;
     match mono_item {
         MonoItem::Fn(instance) => {
             let def_id = match instance.def {
@@ -1216,6 +1330,19 @@ fn characteristic_def_id_of_mono_item<'tcx>(
                 // Specializations containing a local callable change with that callable, not
                 // with unrelated instantiations from the upstream generic's defining module.
                 return Some(local_def_id);
+            }
+
+            // Instances parameterized directly by a local type often change
+            // with that type. Give them the same module as its definition.
+            if cx.group_instances
+                && !def_id.is_local()
+                && mono_item.is_generic_fn()
+                && let Some(owner) = instance.args.types().find_map(|t| {
+                    let ty::Adt(def, _) = t.kind() else { return None };
+                    def.did().is_local().then_some(def.did())
+                })
+            {
+                return Some(owner);
             }
 
             // If this is a method, we want to put it into the same module as
@@ -1318,10 +1445,12 @@ fn mono_item_linkage_and_visibility<'tcx>(
     tcx: TyCtxt<'tcx>,
     mono_item: &MonoItem<'tcx>,
     can_be_internalized: &mut bool,
+    requires_ordinary_placement: &mut bool,
     can_export_generics: bool,
     always_export_generics: bool,
 ) -> (Linkage, Visibility) {
     if let Some(explicit_linkage) = mono_item.explicit_linkage(tcx) {
+        *requires_ordinary_placement = true;
         return (explicit_linkage, Visibility::Default);
     }
     let vis = mono_item_visibility(
