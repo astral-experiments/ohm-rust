@@ -446,20 +446,24 @@ impl<'a> CrateLocator<'a> {
         let should_check_staticlibs = !patterns
             .iter()
             .any(|&(prefix, suffix, _)| prefix == staticlib_prefix && suffix == staticlib_suffix);
+        // Rlibs, metadata and interfaces share the "lib" prefix. Dylibs
+        // and static libraries on many targets use it too.
+        let common = self.filesearch.library_candidates(rmeta_prefix, self.path_kind);
+        let range = |prefix: &str| {
+            if prefix == rmeta_prefix {
+                common
+            } else {
+                self.filesearch.library_candidates(prefix, self.path_kind)
+            }
+        };
         if should_check_staticlibs {
-            for (_, path) in self.filesearch.get_library_candidates(
-                staticlib_prefix,
-                staticlib_suffix,
-                self.path_kind,
-            ) {
+            for (_, path) in range(staticlib_prefix).with_suffix(staticlib_suffix) {
                 crate_rejections.via_kind.push(CrateMismatch { path, got: "static".to_string() });
             }
         }
 
         let mut paths = patterns.into_iter().flat_map(|(prefix, suffix, kind)| {
-            self.filesearch
-                .get_library_candidates(prefix, suffix, self.path_kind)
-                .map(move |(hash, path)| (hash, path, kind))
+            range(prefix).with_suffix(suffix).map(move |(hash, path)| (hash, path, kind))
         });
         let Some(first) = paths.next() else { return Ok(None) };
         let second = paths.next();

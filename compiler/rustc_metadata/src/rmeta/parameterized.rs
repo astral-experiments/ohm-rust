@@ -78,7 +78,6 @@ trivially_parameterized_over_tcx! {
     crate::rmeta::CrateDep,
     crate::rmeta::CrateHeader,
     crate::rmeta::CrateRoot,
-    crate::rmeta::CrateRootUnhashed,
     crate::rmeta::IncoherentImpls,
     crate::rmeta::PrivateChild,
     crate::rmeta::ProcMacroKind,

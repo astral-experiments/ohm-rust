@@ -940,15 +940,21 @@ impl CStore {
     }
 
     pub fn set_used_recursively(&mut self, cnum: CrateNum) {
-        let cdata = self.get_crate_data_mut(cnum);
-        if !cdata.used {
-            cdata.used = true;
-            let cnum_map = mem::take(&mut cdata.cnum_map);
-            for &dep_cnum in cnum_map.iter() {
-                self.set_used_recursively(dep_cnum);
-            }
-            self.get_crate_data_mut(cnum).cnum_map = cnum_map;
+        if !self.get_crate_data(cnum).used {
+            self.mark_used(cnum);
         }
+    }
+
+    fn mark_used(&mut self, cnum: CrateNum) {
+        let cdata = self.get_crate_data_mut(cnum);
+        cdata.used = true;
+        let cnum_map = mem::take(&mut cdata.cnum_map);
+        for &dep_cnum in cnum_map.iter() {
+            if !self.get_crate_data(dep_cnum).used {
+                self.mark_used(dep_cnum);
+            }
+        }
+        self.get_crate_data_mut(cnum).cnum_map = cnum_map;
     }
 
     /// Track how an extern crate has been loaded. Called after resolving an import in the local crate.
@@ -966,25 +972,23 @@ impl CStore {
             "this function should not be called on transitive dependencies"
         );
         self.set_resolved_extern_crate_name(name, cnum);
-        self.update_transitive_extern_crate_diagnostics(cnum, extern_crate);
+        if self.get_crate_data_mut(cnum).update_extern_crate_diagnostics(extern_crate) {
+            self.propagate_extern_crate_diagnostics(cnum, extern_crate);
+        }
     }
 
-    /// `CrateMetadata` uses `ExternCrate` only for diagnostics
-    fn update_transitive_extern_crate_diagnostics(
-        &mut self,
-        cnum: CrateNum,
-        extern_crate: ExternCrate,
-    ) {
-        let cdata = self.get_crate_data_mut(cnum);
-        if cdata.update_extern_crate_diagnostics(extern_crate) {
-            // Propagate the extern crate info to dependencies if it was updated.
-            let extern_crate = ExternCrate { dependency_of: cnum, ..extern_crate };
-            let cnum_map = mem::take(&mut cdata.cnum_map);
-            for &dep_cnum in cnum_map.iter() {
-                self.update_transitive_extern_crate_diagnostics(dep_cnum, extern_crate);
+    /// Propagate a better diagnostic location to dependencies in discovery order.
+    fn propagate_extern_crate_diagnostics(&mut self, cnum: CrateNum, extern_crate: ExternCrate) {
+        let inherited = ExternCrate { dependency_of: cnum, ..extern_crate };
+        let cnum_map = mem::take(&mut self.get_crate_data_mut(cnum).cnum_map);
+        for &dep_cnum in cnum_map.iter() {
+            // The same crate can occur in many transitive lists. Only
+            // recurse through a crate if its preferred location changed.
+            if self.get_crate_data_mut(dep_cnum).update_extern_crate_diagnostics(inherited) {
+                self.propagate_extern_crate_diagnostics(dep_cnum, inherited);
             }
-            self.get_crate_data_mut(cnum).cnum_map = cnum_map;
         }
+        self.get_crate_data_mut(cnum).cnum_map = cnum_map;
     }
 }
 

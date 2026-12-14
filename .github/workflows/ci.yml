@@ -263,6 +263,11 @@ jobs:
           tests/ui/sized/reject-unsized-fn-params.rs
           tests/incremental/region-scope-parents.rs
 
+      - name: Check crate filename searches
+        run: >-
+          python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
+          --set rust.lto=off test --stage 1 compiler/rustc_session --test-args filesearch::tests
+
       - name: Run bitset unit tests
         run: >-
           python3 x.py --ci false --set build.submodules=false --set rust.debug-assertions=true
