@@ -507,21 +507,32 @@ fn place_split_root<'tcx>(
     place_inlined(cx, cgu, item, &|copy| original[&copy]);
 }
 
-/// Ohm gives unoptimized macro helpers room for a second CGU. Keep them together
-/// unless we can isolate the token-processing code that benefits from optimization.
+/// Keep an unoptimized macro helper together unless we can isolate its
+/// token-processing code. Shared libraries must import proc_macro directly to
+/// opt into grouping with the default codegen unit count.
 fn group_macro_helper(tcx: TyCtxt<'_>) -> bool {
     let sess = tcx.sess;
     let opts = &sess.opts;
-    matches!(sess.codegen_units(), CodegenUnits::User(2))
+    let explicit = matches!(sess.codegen_units(), CodegenUnits::User(2))
+        && opts.debuginfo == DebugInfo::None
         && opts.unstable_opts.llvm_module_flag.iter().any(|(name, value, behavior)| {
             name == "ohm.proc-macro-helper" && *value == 1 && behavior == "max"
-        })
+        });
+    let shared = matches!(sess.codegen_units(), CodegenUnits::Default(n) if n > 1)
+        && matches!(opts.debuginfo, DebugInfo::None | DebugInfo::LineTablesOnly)
+        && opts.unstable_opts.ohm_shared_stages
+        && opts.unstable_opts.public_api_hash
+        && opts.unstable_opts.ohm_check_relink_inputs
+        && sess.sanitizers().is_empty()
+        && !opts.unstable_opts.debuginfo_for_profiling
+        && opts.unstable_opts.llvm_module_flag.is_empty()
+        && opts.cg.llvm_args.is_empty();
+    (explicit || shared)
         && opts.incremental.is_none()
         && tcx.crate_types() == [CrateType::Rlib]
         && sess.target.arch == Arch::X86_64
         && sess.target.os == Os::Linux
         && opts.optimize == OptLevel::No
-        && opts.debuginfo == DebugInfo::None
         && sess.lto() == Lto::No
         && !opts.cg.linker_plugin_lto.enabled()
         && !opts.cg.no_prepopulate_passes
@@ -533,6 +544,11 @@ fn group_macro_helper(tcx: TyCtxt<'_>) -> bool {
         && opts.unstable_opts.llvm_plugins.is_empty()
         && opts.unstable_opts.autodiff.is_empty()
         && opts.unstable_opts.codegen_backend.is_none()
+        && (explicit
+            || tcx.crates(()).iter().any(|&krate| {
+                tcx.crate_name(krate) == sym::proc_macro
+                    && tcx.extern_crate(krate).is_some_and(|e| e.is_direct())
+            }))
 }
 
 /// Group functions that exchange tokens or text with their nearby callees. LLVM
