@@ -549,7 +549,7 @@ fn split_large_codegen_units<'tcx>(
     }
     // Spend only spare slots so existing non-shim partitions keep their budget.
     if clustered && budget > codegen_units.len() {
-        let slots = (budget - codegen_units.len() + 1).min(8);
+        let slots = budget - codegen_units.len() + 1;
         if let Some(index) = codegen_units.iter().position(|unit| {
             unit.partition_key().as_str().ends_with("-fallback.cgu")
                 && unit.size_estimate() >= 2 * TARGET_SIZE
@@ -591,12 +591,7 @@ fn split_argument_families<'tcx>(
         let mut anchors = vec![None; source.items().len()];
         for &(id, item, _) in &roots {
             if let Some(owner) = argument_family(item) {
-                let hash = *hashes.entry(owner).or_insert_with(|| {
-                    let mut hasher = StableHasher::new();
-                    cx.tcx.def_path(owner).to_string_no_crate_verbose().hash(&mut hasher);
-                    let hash: Fingerprint = hasher.finish();
-                    hash.to_smaller_hash().as_u64()
-                });
+                let hash = *hashes.entry(owner).or_insert_with(|| family_hash(cx.tcx, owner));
                 // Prefer a local type even when another root only names upstream
                 // types. The minimum is independent of root iteration order.
                 let key = (!owner.is_local(), hash);
@@ -636,6 +631,13 @@ fn argument_family(item: MonoItem<'_>) -> Option<DefId> {
     fallback
 }
 
+fn family_hash(tcx: TyCtxt<'_>, owner: DefId) -> u64 {
+    let mut hasher = StableHasher::new();
+    tcx.def_path(owner).to_string_no_crate_verbose().hash(&mut hasher);
+    let hash: Fingerprint = hasher.finish();
+    hash.to_smaller_hash().as_u64()
+}
+
 fn split_shim_components<'tcx>(
     cx: &PartitioningCx<'_, 'tcx>,
     units: &mut Vec<CodegenUnit<'tcx>>,
@@ -649,8 +651,41 @@ fn split_shim_components<'tcx>(
     for &(id, _, _) in &roots {
         counts[id] += 1;
     }
-    split_components(cx, units, index, roots, "shims", |id| {
-        (counts[id].ilog2() as usize).min(slots - 1)
+    // Reserve up to 16 size classes. Spend at most 32 further slots on
+    // types defined inside items, e.g. a state struct local to a function.
+    // These tend to change along with the enclosing item. Keep large
+    // components in their size classes to preserve folding opportunities.
+    let classes = slots.min(16);
+    let extra = (slots - classes).min(32);
+    let mut anchors = vec![None; counts.len()];
+    if extra > 0 {
+        let mut hashes = UnordMap::default();
+        for &(id, item, _) in &roots {
+            if counts[id] >= 128 {
+                continue;
+            }
+            let MonoItem::Fn(instance) = item else { continue };
+            for arg in instance.args.iter().flat_map(|arg| arg.walk()).take(24) {
+                let ty::GenericArgKind::Type(t) = arg.kind() else { continue };
+                let ty::Adt(def, _) = *t.kind() else { continue };
+                let owner = def.did();
+                if !owner.is_local() {
+                    continue;
+                }
+                let hash = *hashes.entry(owner).or_insert_with(|| {
+                    (cx.tcx.def_kind(cx.tcx.parent(owner)) != DefKind::Mod)
+                        .then(|| family_hash(cx.tcx, owner))
+                });
+                if let Some(hash) = hash {
+                    // Use the same anchor regardless of root iteration order.
+                    anchors[id] = Some(anchors[id].map_or(hash, |old| cmp::min(old, hash)));
+                }
+            }
+        }
+    }
+    split_components(cx, units, index, roots, "shims", |id| match anchors[id] {
+        Some(hash) => classes + hash as usize % extra,
+        None => (counts[id].ilog2() as usize).min(classes - 1),
     });
 }
 
