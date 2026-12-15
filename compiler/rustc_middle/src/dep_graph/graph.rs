@@ -1018,6 +1018,58 @@ impl DepGraph {
         self.data()?.try_mark_green(tcx, dep_node)
     }
 
+    /// Give monomorphization a chance to recover opaque keys when validating the cached
+    /// partition. Visit inputs in the original dependency order, stopping at the first one we
+    /// cannot validate. Never mark the partition here based on a hint: the normal query path
+    /// still validates it. Only retained rows can carry their indices across sessions.
+    pub fn refresh_partition_inputs(
+        &self,
+        tcx: TyCtxt<'_>,
+        mut refresh: impl FnMut(u32) -> Option<()>,
+    ) -> Option<()> {
+        let data = self.data()?;
+        if !data.current.encoder.retains_indices() {
+            return None;
+        }
+        let node = DepNode::construct(tcx, DepKind::incremental_mono_item_partitions, &());
+        let index = data.previous.node_to_index_opt(&node)?;
+        if data.try_mark_green(tcx, &node).is_some() {
+            return Some(());
+        }
+
+        // The first non-green input already failed validation. After repairing it, validate
+        // subsequent inputs once each instead of rescanning the entire prefix for every key.
+        let frame = MarkFrame { index, parent: None };
+        let mut first = true;
+        data.previous.try_for_each_edge(index, |dep| {
+            match data.colors.get(dep) {
+                DepNodeColor::Green(_) => return Some(()),
+                DepNodeColor::Red => return None,
+                DepNodeColor::Unknown => {}
+            }
+            let kind = data.previous.index_to_node(dep).kind;
+            if !first {
+                if !tcx.is_eval_always(kind)
+                    && data.try_mark_previous_green::<true>(tcx, dep, Some(&frame), None).is_some()
+                {
+                    return Some(());
+                }
+                if data.try_force_green(tcx, dep, &frame).is_some() {
+                    return Some(());
+                }
+            }
+            first = false;
+            if kind != DepKind::items_of_instance {
+                return None;
+            }
+            refresh(dep.as_u32())
+        })
+    }
+
+    pub fn previous_node_slot(&self, node: &DepNode) -> Option<u32> {
+        Some(self.data()?.previous.node_to_index_opt(node)?.as_u32())
+    }
+
     pub fn previous_associated_value_item(
         &self,
         node: DepNode,

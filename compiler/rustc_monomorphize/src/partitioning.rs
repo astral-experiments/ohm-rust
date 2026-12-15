@@ -741,7 +741,10 @@ fn derived_impl_owner<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>) -> Option<D
     let (impl_id, DefKind::Impl { of_trait: true }) = tcx.assoc_parent(method)? else {
         return None;
     };
-    if !tcx.is_automatically_derived(impl_id) {
+    // A local impl is always an owner. Look up its attributes directly: reading the
+    // entire impl makes a shifted method invalidate the whole crate's partition.
+    let owner = rustc_hir::HirId::make_owner(impl_id.expect_local());
+    if !rustc_attr_ir::find_attr!(tcx, owner, AutomaticallyDerived) {
         return None;
     }
     let self_ty = tcx.instantiate_and_normalize_erasing_regions(
@@ -1879,7 +1882,7 @@ fn assert_symbols_are_distinct<'tcx>(tcx: TyCtxt<'tcx>, mono_items: &[MonoItem<'
     }
 }
 
-fn collect_and_partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
+pub(super) fn collect_and_partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitions<'_> {
     let (items, usage_map) = collector::collect_crate_mono_items(tcx);
     // Perform checks that need to operate on the entire mono item graph
     target_specific_checks(tcx, &items, &usage_map);
@@ -2058,7 +2061,7 @@ pub(crate) fn provide(providers: &mut Providers) {
         {
             crate::prepare_incremental_monomorphization(tcx);
             tcx.dcx().abort_if_errors();
-            tcx.incremental_mono_item_partitions(())
+            crate::mono_paths::partitions(tcx)
         } else {
             collect_and_partition_mono_items(tcx, ())
         };
@@ -2106,21 +2109,38 @@ pub(crate) fn provide(providers: &mut Providers) {
             | InstanceKind::Shim(ShimKind::DropGlue(..))
             | InstanceKind::Shim(ShimKind::AsyncDropGlueCtor(..)) => {
                 let mir = tcx.instance_mir(def);
-                mir.basic_blocks
-                    .iter()
-                    .map(|bb| {
-                        bb.statements
-                            .iter()
-                            .filter_map(|stmt| match stmt.kind {
-                                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) => {
-                                    None
-                                }
-                                _ => Some(stmt),
-                            })
-                            .count()
-                            + 1
-                    })
-                    .sum()
+                let size: usize =
+                    mir.basic_blocks
+                        .iter()
+                        .map(|bb| {
+                            bb.statements
+                                .iter()
+                                .filter_map(|stmt| match stmt.kind {
+                                    StatementKind::StorageLive(_)
+                                    | StatementKind::StorageDead(_) => None,
+                                    _ => Some(stmt),
+                                })
+                                .count()
+                                + 1
+                        })
+                        .sum();
+                // Estimates feed splitting and scheduling. Keep small edits inside the
+                // same bucket for sizeable local functions in ordinary incremental builds.
+                // Error is at most eight statements; never cross the placement threshold.
+                if size >= 128
+                    && tcx.sess.opts.incremental.is_some()
+                    && tcx.sess.opts.unstable_opts.ohm_incremental_mono_partitions
+                    && tcx.sess.opts.unstable_opts.ohm_stable_cgu_merging
+                    && tcx.sess.opts.optimize == OptLevel::Less
+                    && let InstanceKind::Item(id) = def
+                    && id.is_local()
+                    && tcx.def_kind(id) == DefKind::Fn
+                    && !tcx.generics_of(id).requires_monomorphization(tcx)
+                {
+                    (size & !15) + 8
+                } else {
+                    size
+                }
             }
             // Other compiler-generated shims size estimate: 1
             _ => 1,
