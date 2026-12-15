@@ -36,10 +36,23 @@ fn check(ir: &str, op: &str, name: &str, expected: &[usize]) {
 
 fn main() {
     // Move the private tail within one size bucket, cross a boundary, then shrink.
-    for (size, hint) in [(63, 63), (72, 64), (76, 64), (80, 80), (81, 80), (72, 64)] {
+    let sizes = [(63, 63), (72, 64), (76, 64), (80, 80), (81, 80), (72, 64)];
+    // Insert methods before the one we call. Three header slots and the last
+    // method account for 32 bytes before the additional methods.
+    let tables = [(3, 56), (4, 64), (5, 64), (6, 80), (4, 64), (5, 64)];
+    for ((size, hint), (extra, table_hint)) in sizes.into_iter().zip(tables) {
         rfs::write("length.rs", (size - 1).to_string());
+        let methods =
+            (0..extra).map(|i| format!("fn m{i}(&self) -> u8 {{ 0 }}\n")).collect::<String>();
+        rfs::write(
+            "methods.rs",
+            format!("pub trait Methods {{ {methods} fn last(&self) -> u8; }}"),
+        );
         let up = compile("up", true);
         let down = compile("down", true);
+        check(&up, "define ", "@read_last(", &[table_hint]);
+        check(&down, "declare ", "@read_last(", &[table_hint]);
+        check(&down, "call ", "@read_last(", &[table_hint]);
         check(&up, "define ", "@compare_blocks(", &[size, size]);
         check(&down, "declare ", "@compare_blocks(", &[hint, hint]);
         check(&down, "call ", "@compare_blocks(", &[hint, hint]);
@@ -52,6 +65,8 @@ fn main() {
         assert_eq!(run("down").stdout_utf8().trim(), size.to_string());
     }
     let down = compile("down", false);
+    check(&down, "declare ", "@read_last(", &[72]);
+    check(&down, "call ", "@read_last(", &[72]);
     check(&down, "declare ", "@compare_blocks(", &[72, 72]);
     check(&down, "call ", "@compare_blocks(", &[72, 72]);
 }

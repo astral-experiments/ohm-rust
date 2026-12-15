@@ -9,6 +9,20 @@ pub struct Public(pub Block);
 #[repr(transparent)]
 pub struct Generic<T>(T);
 
+include!("methods.rs");
+
+impl Methods for Block {
+    fn last(&self) -> u8 {
+        self.tail
+    }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn read_last(value: &dyn Methods, enabled: bool) -> u8 {
+    if enabled { value.last() } else { 0 }
+}
+
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn c_tail(block: &Block) -> u8 {
