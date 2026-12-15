@@ -176,6 +176,18 @@ fn vtable_arg_hint(
     attrs: &ArgAttributes,
 ) -> Option<ArgAttributes> {
     let rounded = rounded_borrow_hint(sess, conv, attrs)?;
+    // A closure capturing only a trait object can pass it directly as
+    // its environment. Keep the same guarantee when the borrow travels
+    // through a monomorphized helper.
+    let ty = if let ty::Closure(_, args) = *ty.kind() {
+        let captures = args.as_closure().upvar_tys();
+        if captures.len() != 1 {
+            return None;
+        }
+        captures[0]
+    } else {
+        ty
+    };
     if let ty::Ref(_, referent, _) = *ty.kind()
         && matches!(referent.kind(), ty::Dynamic(..))
     {
