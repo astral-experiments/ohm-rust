@@ -337,13 +337,15 @@ fn check_refreshed_dependency_hash(output: &str) {
         rfs::write("detail.rs", "#[inline(always)] pub fn inner(n: usize) -> usize { n + 1 }\n");
         rfs::write(
             "producer.rs",
-            "mod detail;\n#[inline(always)] pub fn helper(n: usize) -> usize { detail::inner(n) }\n",
+            "mod detail;\n\
+             #[inline(always)] pub fn helper(n: usize) -> usize { detail::inner(n) }\n",
         );
         compile("producer", "producer-incr").run();
         rfs::write("refresh_supplier.rs", "pub struct Marker;\n");
         rfs::write(
             "refresh_facade.rs",
-            "pub use refresh_supplier::Marker;\n#[inline] pub fn test<T>(n: usize) -> usize { producer::helper(n) }\n",
+            "pub use refresh_supplier::Marker;\n\
+             #[inline] pub fn test<T>(n: usize) -> usize { producer::helper(n) }\n",
         );
         let inline_facade = |incremental: &str| {
             compile("refresh_facade", incremental)
