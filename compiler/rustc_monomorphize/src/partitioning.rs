@@ -537,7 +537,86 @@ fn split_large_codegen_units<'tcx>(
     if remaining > 0 && split_limit > 1 {
         split_derived_impls(cx, codegen_units, unsplit, remaining, split_limit);
     }
+    // Spend only spare slots so existing non-shim partitions keep their budget.
+    if clustered && budget > codegen_units.len() {
+        let slots = (budget - codegen_units.len() + 1).min(8);
+        if let Some(index) = codegen_units.iter().position(|unit| {
+            unit.partition_key().as_str().ends_with("-fallback.cgu")
+                && unit.size_estimate() >= 2 * TARGET_SIZE
+                && can_split_codegen_unit(unit)
+        }) {
+            split_shim_components(cx, codegen_units, index, slots);
+        }
+    }
     codegen_units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+}
+
+/// Separate disconnected groups of shims without cutting an internal call edge.
+/// Trace backwards from every root, uniting it with callers in the same unit.
+/// This reaches private copies only when they lead back to a root. Other private
+/// copies can appear in multiple shards without losing an inlining opportunity.
+fn split_shim_components<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    units: &mut Vec<CodegenUnit<'tcx>>,
+    index: usize,
+    slots: usize,
+) {
+    let source = &units[index];
+    let items = source.items();
+    let mut components = rustc_data_structures::union_find::UnionFind::<usize>::new(items.len());
+    let mut seen = vec![false; items.len()];
+    let mut pending = Vec::new();
+    for (i, (&item, data)) in items.iter().enumerate() {
+        if !data.inlined {
+            seen[i] = true;
+            pending.push((i, item));
+        }
+    }
+    while let Some((i, item)) = pending.pop() {
+        for user in cx.usage_map.get_user_items(item) {
+            let Some(j) = items.get_index_of(user) else { continue };
+            components.unify(i, j);
+            if !seen[j] {
+                seen[j] = true;
+                pending.push((j, *user));
+            }
+        }
+    }
+
+    // Similar-sized destructor trees often fold together. Bin by root count,
+    // independent of traversal order and the size of unrelated components.
+    let mut counts = vec![0usize; items.len()];
+    let mut roots = Vec::new();
+    for (i, (&item, &data)) in items.iter().enumerate() {
+        if !data.inlined {
+            let component = components.find(i);
+            counts[component] += 1;
+            roots.push((component, item, data));
+        }
+    }
+    let bucket_for = |id: usize| (counts[id].ilog2() as usize).min(slots - 1);
+    if let Some((first, _, _)) = roots.first()
+        && roots.iter().all(|(id, _, _)| bucket_for(*id) == bucket_for(*first))
+    {
+        return;
+    }
+    let mut shards = FxIndexMap::default();
+    for (component, item, data) in roots {
+        let bucket = bucket_for(component);
+        let shard = shards.entry(bucket).or_insert_with(|| {
+            let name = format!("{}-ohm-shims-{bucket}", source.name());
+            let key = Symbol::intern(&format!("{}-ohm-shims-{bucket}", source.partition_key()));
+            new_split_codegen_unit(cx.tcx, &name, key)
+        });
+        place_split_root(cx, shard, items, item, data);
+    }
+    if shards.len() > 1 {
+        units.swap_remove(index);
+        units.extend(shards.into_values().map(|mut shard| {
+            shard.compute_size_estimate();
+            shard
+        }));
+    }
 }
 
 /// Follow a private chain of callers in this unit so a helper can still be
