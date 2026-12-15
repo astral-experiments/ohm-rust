@@ -10,10 +10,10 @@ use std::path::Path;
 use rustc_ast::token::{Delimiter, TokenKind};
 use rustc_ast::tokenstream::TokenTree;
 use rustc_data_structures::fingerprint::Fingerprint;
-use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap};
 use rustc_data_structures::memmap::Mmap;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
-use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
+use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
 use rustc_macros::{Decodable, Encodable};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::codec::TyEncoder;
@@ -29,8 +29,17 @@ use crate::rmeta::table::FixedSizeEncoding;
 #[derive(Encodable, Decodable)]
 pub(super) struct NativePrefixInputs {
     crate_identity: Fingerprint,
-    sources: FxIndexMap<StableSourceFileId, Fingerprint>,
+    sources: FxIndexMap<StableSourceFileId, NativeSource>,
     pub(super) recipe: Vec<u8>,
+}
+
+/// Use the crate number and source table index as hints only. Validation still
+/// requires the current stable ID, source hash, crate number and metadata index.
+#[derive(PartialEq, Eq, Encodable, Decodable)]
+struct NativeSource {
+    hash: Fingerprint,
+    cnum: u32,
+    index: u32,
 }
 
 impl NativePrefixInputs {
@@ -45,25 +54,54 @@ impl NativePrefixInputs {
         hasher.finish()
     }
 
-    fn unchanged(&self, tcx: TyCtxt<'_>) -> bool {
+    fn unchanged(
+        &self,
+        tcx: TyCtxt<'_>,
+        changed: &FxHashSet<CrateNum>,
+        detached: &mut ValidationFiles,
+    ) -> bool {
         let sm = tcx.sess.source_map();
         self.crate_identity == Self::crate_identity(tcx)
-            && self.sources.iter().all(|(&id, &old)| {
-                sm.source_file_by_stable_id(id)
-                    .is_some_and(|file| Self::source_fingerprint(&file) == old)
+            && self.sources.iter().all(|(&id, old)| {
+                if let Some(file) = sm.source_file_by_stable_id(id) {
+                    return file.stable_id == id && Self::native_source(&file) == *old;
+                }
+                // A green query can leave a foreign source file unloaded. Look up
+                // just that slot without registering it. Require the supplier's public
+                // hash to match in addition to the exact source and slot checks below.
+                let Some(&cnum) = tcx.crates(()).iter().find(|cnum| cnum.as_u32() == old.cnum)
+                else {
+                    return false;
+                };
+                if changed.contains(&cnum) {
+                    return false;
+                }
+                let Some(file) = crate::creader::CStore::from_tcx(tcx)
+                    .get_crate_data(cnum)
+                    .prefix_source_file(tcx, old.index, id)
+                else {
+                    return false;
+                };
+                if Self::native_source(&file) != *old {
+                    return false;
+                }
+                detached.insert(id, file);
+                true
             })
     }
 
     /// Native item hashes depend on display columns and may include DWARF checksums.
     /// Foreign locations also retain a source-table index in the producer's metadata.
-    fn source_fingerprint(file: &SourceFile) -> Fingerprint {
+    fn native_source(file: &SourceFile) -> NativeSource {
         let mut hasher = StableHasher::new();
         file.src_hash.hash(&mut hasher);
-        file.cnum.as_u32().hash(&mut hasher);
-        if let ExternalSource::Foreign { metadata_index, .. } = &*file.external_src.read() {
-            metadata_index.hash(&mut hasher);
-        }
-        hasher.finish()
+        let index =
+            if let ExternalSource::Foreign { metadata_index, .. } = &*file.external_src.read() {
+                *metadata_index
+            } else {
+                0
+            };
+        NativeSource { hash: hasher.finish(), cnum: file.cnum.as_u32(), index }
     }
 }
 
@@ -90,7 +128,7 @@ impl DependencyHashMode {
         match self {
             Self::Tracked => b"ohm-metadata-prefix-v3\0",
             Self::Check => b"ohm-metadata-prefix-v4\0",
-            Self::Native(_) => b"ohm-metadata-prefix-v6\0",
+            Self::Native(_) => b"ohm-metadata-prefix-v7\0",
         }
     }
 
@@ -104,18 +142,25 @@ impl DependencyHashMode {
             inputs
                 .sources
                 .entry(file.stable_id)
-                .or_insert_with(|| NativePrefixInputs::source_fingerprint(file));
+                .or_insert_with(|| NativePrefixInputs::native_source(file));
         }
     }
 
-    pub(super) fn can_refresh(&self, tcx: TyCtxt<'_>) -> bool {
+    pub(super) fn can_refresh(
+        &self,
+        tcx: TyCtxt<'_>,
+        changed: &FxHashSet<CrateNum>,
+        detached: &mut ValidationFiles,
+    ) -> bool {
         match self {
             Self::Tracked => false,
             Self::Check => true,
-            Self::Native(inputs) => inputs.unchanged(tcx),
+            Self::Native(inputs) => inputs.unchanged(tcx, changed, detached),
         }
     }
 }
+
+pub(super) type ValidationFiles = FxHashMap<StableSourceFileId, SourceFile>;
 
 #[derive(Encodable, Decodable)]
 pub(super) struct MetadataProtectedSpan {
@@ -253,10 +298,19 @@ impl MetadataProtectedSpan {
         Some(Self { source_file_id: source_file.stable_id, start, end, fingerprint })
     }
 
-    pub(super) fn unchanged(&self, tcx: TyCtxt<'_>) -> bool {
+    pub(super) fn unchanged(&self, tcx: TyCtxt<'_>, detached: &ValidationFiles) -> bool {
         let Some(source_file) = tcx.sess.source_map().source_file_by_stable_id(self.source_file_id)
         else {
-            return false;
+            let Some(file) = detached.get(&self.source_file_id) else { return false };
+            if self.start > self.end || self.end > file.normalized_source_len.0 {
+                return false;
+            }
+            // File-relative offsets are independent of session byte positions.
+            // As in fresh capture, source availability itself is part of the guard.
+            tcx.sess.source_map().ensure_source_file_source_present(file);
+            return file.external_src.read().get_source().map(|src| {
+                metadata_fingerprint(&src.as_bytes()[self.start as usize..self.end as usize])
+            }) == self.fingerprint;
         };
         let Some(start) = source_file.start_pos.0.checked_add(self.start) else {
             return false;
@@ -524,7 +578,11 @@ impl MetadataPrefixManifest {
         if matches!(mode, DependencyHashMode::Native(_)) {
             skip(&mut bytes, 16)?;
             let count = usize::try_from(read_unsigned(&mut bytes, usize::BITS)?).ok()?;
-            skip(&mut bytes, count.checked_mul(32)?)?;
+            for _ in 0..count {
+                skip(&mut bytes, 32)?;
+                read_unsigned(&mut bytes, u32::BITS)?;
+                read_unsigned(&mut bytes, u32::BITS)?;
+            }
             let len = usize::try_from(read_unsigned(&mut bytes, usize::BITS)?).ok()?;
             skip(&mut bytes, len)?;
         }

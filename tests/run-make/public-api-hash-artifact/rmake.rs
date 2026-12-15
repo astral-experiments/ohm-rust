@@ -265,7 +265,7 @@ fn check_refreshed_dependency_hash(output: &str) {
     let magic = if output == "metadata" {
         b"ohm-metadata-prefix-v4\0"
     } else {
-        b"ohm-metadata-prefix-v6\0"
+        b"ohm-metadata-prefix-v7\0"
     };
     assert!(manifest_bytes.starts_with(magic));
     manifest_bytes[magic.len() - 2] = b'3';
@@ -331,6 +331,45 @@ fn check_refreshed_dependency_hash(output: &str) {
         let moved = rfs::read("librefresh_facade.rmeta");
         facade("cold-moved-facade");
         assert_eq!(moved, rfs::read("librefresh_facade.rmeta"));
+
+        // MIR inlining gives the generic facade a span from a private module.
+        // On a green MIR query nothing loads that module's source file.
+        rfs::write("detail.rs", "#[inline(always)] pub fn inner(n: usize) -> usize { n + 1 }\n");
+        rfs::write(
+            "producer.rs",
+            "mod detail;\n#[inline(always)] pub fn helper(n: usize) -> usize { detail::inner(n) }\n",
+        );
+        compile("producer", "producer-incr").run();
+        rfs::write("refresh_supplier.rs", "pub struct Marker;\n");
+        rfs::write(
+            "refresh_facade.rs",
+            "pub use refresh_supplier::Marker;\n#[inline] pub fn test<T>(n: usize) -> usize { producer::helper(n) }\n",
+        );
+        let inline_facade = |incremental: &str| {
+            compile("refresh_facade", incremental)
+                .extern_("refresh_supplier", "librefresh_supplier.rmeta")
+                .extern_("producer", "libproducer.rmeta")
+                .arg("-Zinline-mir")
+                .run()
+        };
+        supplier("refresh-supplier");
+        inline_facade("inline-facade");
+        rfs::write("refresh_supplier.rs", "pub struct Marker;\npub struct Addition;\n");
+        supplier("refresh-supplier");
+        inline_facade("inline-facade").assert_stderr_contains("reused metadata item prefix");
+        let inlined = rfs::read("librefresh_facade.rmeta");
+        inline_facade("cold-inline-facade");
+        assert_eq!(inlined, rfs::read("librefresh_facade.rmeta"));
+
+        // The source disappears without a new producer build. The retained
+        // span contributed text to the public hash, so replay is no longer safe.
+        rfs::remove_file("detail.rs");
+        rfs::write("refresh_supplier.rs", "pub struct Marker;\n");
+        supplier("refresh-supplier");
+        inline_facade("inline-facade").assert_stderr_not_contains("reused metadata item prefix");
+        let absent = rfs::read("librefresh_facade.rmeta");
+        inline_facade("cold-absent-facade");
+        assert_eq!(absent, rfs::read("librefresh_facade.rmeta"));
 
         // First change an exported field, then the associated type of a foreign
         // trait impl. Both the ordered item roots and the implicit dependency
