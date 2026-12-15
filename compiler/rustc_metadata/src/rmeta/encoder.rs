@@ -4601,12 +4601,14 @@ fn try_reuse_metadata_prefix(
     // SAFETY: The previous work-product remains immutable; replacement metadata is written to a
     // freshly created inode and atomically renamed only after encoding completes.
     let previous_metadata = unsafe { Mmap::map(file).ok()? };
+    let mut validation_files = metadata_prefix::ValidationFiles::default();
     if manifest.metadata_len != previous_metadata.len()
         || manifest.metadata_fingerprint != metadata_fingerprint(&previous_metadata)
         || manifest.stable_crate_id != tcx.stable_crate_id(LOCAL_CRATE).as_u64()
         || manifest.prefix_position < VERSION_OFFSET
         || manifest.prefix_position > previous_metadata.len()
-        || manifest.protected_spans.iter().any(|span| !span.unchanged(tcx))
+        // A native dependency refresh may supply detached files for this check.
+        || (!native && manifest.protected_spans.iter().any(|span| !span.unchanged(tcx, &validation_files)))
     {
         return None;
     }
@@ -4657,11 +4659,12 @@ fn try_reuse_metadata_prefix(
         return None;
     }
     let mut updated_hashes = Vec::new();
+    let mut changed = FxHashSet::default();
     if previous_root.crate_deps.num_elems != tcx.crates(()).len() {
         return None;
     }
     let mut checked_end = preamble;
-    for ((mut previous, pos), (_, current, _)) in
+    for ((mut previous, pos), (cnum, current, _)) in
         previous_root.crate_deps_with_hash_positions(&metadata).zip(crate_deps(tcx, false, false))
     {
         let end = pos.checked_add(size_of::<u128>())?;
@@ -4674,6 +4677,9 @@ fn try_reuse_metadata_prefix(
         }
         checked_end = end;
         if old_svh != current.hash {
+            if native {
+                changed.insert(cnum);
+            }
             previous.hash = current.hash;
             updated_hashes.push((pos, current.hash.as_u128().to_le_bytes()));
         }
@@ -4681,7 +4687,11 @@ fn try_reuse_metadata_prefix(
             return None;
         }
     }
-    if !updated_hashes.is_empty() && !dependency_hashes.can_refresh(tcx) {
+    if (!updated_hashes.is_empty()
+        && !dependency_hashes.can_refresh(tcx, &changed, &mut validation_files))
+        || (native
+            && manifest.protected_spans.iter().any(|span| !span.unchanged(tcx, &validation_files)))
+    {
         return None;
     }
     let is_terminal = matches!(previous_root.rdr_hashes, PublicHashes::TerminalCheck(_));

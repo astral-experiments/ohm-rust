@@ -2166,8 +2166,11 @@ impl CrateMetadata {
         *slot.get_or_init(|| self.import_source_file(tcx, source_file_index))
     }
 
-    /// Register a file's line breaks and character widths without loading its source text.
-    fn import_source_file(&self, tcx: TyCtxt<'_>, source_file_index: u32) -> ImportedSourceFile {
+    fn decode_source_file(
+        &self,
+        tcx: TyCtxt<'_>,
+        source_file_index: u32,
+    ) -> Option<rustc_span::SourceFile> {
         fn filter<'a>(
             tcx: TyCtxt<'_>,
             real_source_base_dir: &Option<PathBuf>,
@@ -2266,28 +2269,9 @@ impl CrateMetadata {
                 }
             };
 
-        let source_file_to_import = self
-            .root
-            .source_map
-            .get(self, source_file_index)
-            .expect("missing source file")
-            .decode((self, tcx));
-
-        // We can't reuse an existing SourceFile, so allocate a new one
-        // containing the information we need.
-        let rustc_span::SourceFile {
-            mut name,
-            src_hash,
-            checksum_hash,
-            start_pos: original_start_pos,
-            normalized_source_len,
-            unnormalized_source_len,
-            lines,
-            multibyte_chars,
-            normalized_pos,
-            stable_id,
-            ..
-        } = source_file_to_import;
+        let mut file = self.root.source_map.get(self, source_file_index)?.decode((self, tcx));
+        let mut name = file.name;
+        let stable_id = file.stable_id;
         // Compute both identities before applying consumer-side remapping.
         // Forwarded files may belong to another crate. Only re-key a file
         // if its original ID confirms this supplier owns it.
@@ -2349,6 +2333,28 @@ impl CrateMetadata {
             &mut name,
         );
 
+        file.name = name;
+        file.incremental_id = incremental_id;
+        Some(file)
+    }
+
+    /// Register a file's line breaks and character widths without loading its source text.
+    fn import_source_file(&self, tcx: TyCtxt<'_>, source_file_index: u32) -> ImportedSourceFile {
+        let file = self.decode_source_file(tcx, source_file_index).expect("missing source file");
+        let rustc_span::SourceFile {
+            name,
+            src_hash,
+            checksum_hash,
+            start_pos: original_start_pos,
+            normalized_source_len,
+            unnormalized_source_len,
+            lines,
+            multibyte_chars,
+            normalized_pos,
+            stable_id,
+            incremental_id,
+            ..
+        } = file;
         let local_version = tcx.sess.source_map().new_imported_source_file(
             name,
             src_hash,
@@ -2375,6 +2381,33 @@ impl CrateMetadata {
         );
 
         ImportedSourceFile { start: local_version.start_pos, len: normalized_source_len.0 }
+    }
+
+    /// Decode a validation-only view of one lazily loaded file, without assigning
+    /// global byte positions or changing the contents/order of this session's source map.
+    pub(super) fn prefix_source_file(
+        &self,
+        tcx: TyCtxt<'_>,
+        index: u32,
+        id: rustc_span::StableSourceFileId,
+    ) -> Option<rustc_span::SourceFile> {
+        use rustc_data_structures::sync::FreezeLock;
+        use rustc_span::{ExternalSource, ExternalSourceKind};
+
+        // Procedural macros can forward files from other crates under their own ID.
+        if self.root.proc_macro_data.is_some() {
+            return None;
+        }
+        let mut file = self.decode_source_file(tcx, index)?;
+        if file.stable_id != id {
+            return None;
+        }
+        file.cnum = self.cnum;
+        file.external_src = FreezeLock::new(ExternalSource::Foreign {
+            kind: ExternalSourceKind::AbsentOk,
+            metadata_index: index,
+        });
+        Some(file)
     }
 
     fn get_attr_flags(&self, index: DefIndex) -> AttrFlags {
