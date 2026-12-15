@@ -25,7 +25,8 @@ fn compile(name: &str, relink: bool) -> String {
 }
 
 fn check(ir: &str, op: &str, name: &str, expected: &[usize]) {
-    let line = ir.lines().find(|l| l.contains(op) && l.contains(name)).unwrap();
+    let line =
+        ir.lines().find(|l| !l.starts_with(';') && l.contains(op) && l.contains(name)).unwrap();
     let sizes: Vec<usize> = line
         .split("dereferenceable(")
         .skip(1)
@@ -53,6 +54,8 @@ fn main() {
         check(&up, "define ", "@read_last(", &[table_hint]);
         check(&down, "declare ", "@read_last(", &[table_hint]);
         check(&down, "call ", "@read_last(", &[table_hint]);
+        check(&down, "define ", "invoke_capture", &[table_hint]);
+        check(&down, "call ", "invoke_capture", &[table_hint]);
         check(&up, "define ", "@compare_blocks(", &[size, size]);
         check(&down, "declare ", "@compare_blocks(", &[hint, hint]);
         check(&down, "call ", "@compare_blocks(", &[hint, hint]);
