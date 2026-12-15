@@ -126,4 +126,30 @@ fn main() {
     let root = &groups["<Wrapper as std::ops::Drop>::drop"];
     assert_eq!(root, &groups["<Child as std::ops::Drop>::drop"]);
     assert_ne!(root, &groups["<big::Owner1 as std::ops::Drop>::drop"]);
+
+    // This crate fits within the ordinary budget. Two disconnected instances
+    // share a local type, one nested inside an upstream container. Only the
+    // instance with no nominal type argument should stay in the default unit.
+    let body = "x = x.wrapping_mul(257).wrapping_add(3);\n".repeat(1600);
+    let source = format!(
+        r#"
+        pub struct Token;
+        #[inline(never)]
+        fn family<T>(mut x: u64) -> u64 {{
+            {body}
+            x + std::mem::size_of::<T>() as u64
+        }}
+        pub fn start(x: u64) -> (u64, u64, u64) {{
+            (family::<Token>(x), family::<Option<Token>>(x), family::<u8>(x))
+        }}
+    "#,
+    );
+    rfs::write("fixture.rs", source);
+    let families = compile("families", &[]);
+    let plain = &families["family::<u8>"];
+    let local = &families["family::<Token>"];
+    assert_eq!(local, &families["family::<std::option::Option<Token>>"]);
+    assert_ne!(local, plain);
+    let explicit = compile("family_limit", &["-Ccodegen-units=512"]);
+    assert_eq!(explicit["family::<u8>"], explicit["family::<Token>"]);
 }
