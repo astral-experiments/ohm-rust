@@ -114,16 +114,9 @@ fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'
     attrs
 }
 
-/// Stabilize the LLVM hint on calls and declarations that borrow a large opaque
-/// upstream struct. Adding a private field can change this hint in many units
-/// that only pass the pointer along, preventing reuse of their native objects.
-///
-/// Round down so the guarantee remains valid. Keep the exact hint on definitions
-/// because LLVM can use it to speculate loads from the end of the struct.
-fn borrowed_arg_hint(
+fn rounded_borrow_hint(
     sess: &Session,
     conv: CanonAbi,
-    ty: Ty<'_>,
     attrs: &ArgAttributes,
 ) -> Option<ArgAttributes> {
     const GRANULE: u64 = 16;
@@ -139,14 +132,54 @@ fn borrowed_arg_hint(
         && sess.target.llvm_target == "x86_64-unknown-linux-gnu"
         && sess.opts.cg.llvm_args.is_empty()
         && sess.lto() == config::Lto::No
-        && let ty::Ref(_, referent, rustc_hir::Mutability::Not) = *ty.kind()
+    {
+        Some(ArgAttributes { pointee_size: Size::from_bytes(bytes - bytes % GRANULE), ..*attrs })
+    } else {
+        None
+    }
+}
+
+/// Stabilize the LLVM hint on calls and declarations that borrow a large opaque
+/// upstream struct. Adding a private field can change this hint in many units
+/// that only pass the pointer along, preventing reuse of their native objects.
+///
+/// Round down so the guarantee remains valid. Keep the exact hint on definitions
+/// because LLVM can use it to speculate loads from the end of the struct.
+fn borrowed_arg_hint(
+    sess: &Session,
+    conv: CanonAbi,
+    ty: Ty<'_>,
+    attrs: &ArgAttributes,
+) -> Option<ArgAttributes> {
+    let rounded = rounded_borrow_hint(sess, conv, attrs)?;
+    if let ty::Ref(_, referent, rustc_hir::Mutability::Not) = *ty.kind()
         && let ty::Adt(def, args) = *referent.kind()
         && args.is_empty()
         && !def.did().is_local()
         && def.is_struct()
         && def.all_fields().all(|field| !field.vis.is_public())
     {
-        Some(ArgAttributes { pointee_size: Size::from_bytes(bytes - bytes % GRANULE), ..*attrs })
+        Some(rounded)
+    } else {
+        None
+    }
+}
+
+/// Adding a trait method can grow the vtable and invalidate even units that
+/// only forward a trait object. Round the hint on its vtable pointer in calls,
+/// declarations and definitions. This can prevent LLVM from speculating a
+/// load from the last slot when the guaranteed prefix has an odd slot count.
+fn vtable_arg_hint(
+    sess: &Session,
+    conv: CanonAbi,
+    ty: Ty<'_>,
+    attrs: &ArgAttributes,
+) -> Option<ArgAttributes> {
+    let rounded = rounded_borrow_hint(sess, conv, attrs)?;
+    if let ty::Ref(_, referent, _) = *ty.kind()
+        && matches!(referent.kind(), ty::Dynamic(..))
+    {
+        Some(rounded)
     } else {
         None
     }
@@ -661,7 +694,8 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 }
                 PassMode::Pair(a, b) => {
                     let i = apply(a);
-                    let ii = apply(b);
+                    let hint = vtable_arg_hint(cx.sess(), self.conv, arg.layout.ty, b);
+                    let ii = apply(hint.as_ref().unwrap_or(b));
                     if let BackendRepr::ScalarPair { a: scalar_a, b: scalar_b, b_offset: _ } =
                         arg.layout.backend_repr
                     {
@@ -811,7 +845,8 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 }
                 PassMode::Pair(a, b) => {
                     apply(bx.cx, a);
-                    apply(bx.cx, b);
+                    let hint = vtable_arg_hint(bx.cx.sess(), self.conv, arg.layout.ty, b);
+                    apply(bx.cx, hint.as_ref().unwrap_or(b));
                 }
                 PassMode::Cast { cast, pad_i32_count } => {
                     for _ in 0..*pad_i32_count {
