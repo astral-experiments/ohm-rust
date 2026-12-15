@@ -37,14 +37,14 @@ impl From<DefPathData> for DefPathSlot {
 }
 
 impl DefPathSlot {
-    /// Give impls with the same self type and trait syntax a common starting
+    /// Give impls with the same self type and trait spelling a common starting
     /// slot, independent of intervening impls and changes to their methods.
     pub fn written_impl(self_ty: &str, trait_path: Option<&str>) -> Self {
         let mut hasher = StableHasher::new();
         self_ty.hash(&mut hasher);
         trait_path.hash(&mut hasher);
         let hash: Hash64 = hasher.finish();
-        // Start away from the dense disambiguators of macro-generated impls.
+        // Start away from the dense disambiguators of ungrouped impls.
         Self::WrittenImpl(hash.as_u64() as u32 | (1 << 31))
     }
 }
