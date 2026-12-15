@@ -103,4 +103,27 @@ fn main() {
     for items in [&off, &limited, &explicit] {
         assert!(items[GENERIC].starts_with("aux."), "{}", items[GENERIC]);
     }
+
+    // One destructor calls another via a private copy. They must stay in
+    // the same LLVM unit, while an unrelated destructor can split away.
+    let mut source = rfs::read_to_string("fixture.rs");
+    source.push_str(
+        r#"
+        pub struct Wrapper;
+        impl Drop for Wrapper {
+            fn drop(&mut self) { release(); }
+        }
+        pub struct Child;
+        impl Drop for Child {
+            fn drop(&mut self) { std::hint::black_box(()); }
+        }
+        #[inline]
+        fn release() { drop(Child); }
+    "#,
+    );
+    rfs::write("fixture.rs", source);
+    let groups = compile("groups", &[]);
+    let root = &groups["<Wrapper as std::ops::Drop>::drop"];
+    assert_eq!(root, &groups["<Child as std::ops::Drop>::drop"]);
+    assert_ne!(root, &groups["<big::Owner1 as std::ops::Drop>::drop"]);
 }
