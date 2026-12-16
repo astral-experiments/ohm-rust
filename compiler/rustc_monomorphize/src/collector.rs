@@ -583,6 +583,31 @@ fn collect_items_rec<'tcx>(
     }
 }
 
+/// Keep a change to initializer data (e.g. replacing an embedded description)
+/// from invalidating the entire partition when the outgoing references agree.
+/// Distinguish evaluation failure from success with an empty list so the collector
+/// still runs on a newly failing initializer.
+fn static_initializer_items<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> Option<&'tcx [Spanned<MonoItem<'tcx>>]> {
+    let mut items = MonoItems::new();
+    visit_static_initializer(tcx, def_id, &mut items)?;
+    Some(tcx.arena.alloc_from_iter(items))
+}
+
+fn visit_static_initializer<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    used_items: &mut MonoItems<'tcx>,
+) -> Option<()> {
+    let alloc = tcx.eval_static_initializer(def_id).ok()?;
+    for &prov in alloc.inner().provenance().ptrs().values() {
+        collect_alloc(tcx, prov.alloc_id(), used_items);
+    }
+    Some(())
+}
+
 pub(super) fn used_by_static<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -601,10 +626,15 @@ pub(super) fn used_by_static<'tcx>(
         visit_drop_use(tcx, ty, true, span, &mut used_items);
     }
 
-    if let Ok(alloc) = tcx.eval_static_initializer(def_id) {
-        for &prov in alloc.inner().provenance().ptrs().values() {
-            collect_alloc(tcx, prov.alloc_id(), &mut used_items);
+    if tcx.sess.opts.unstable_opts.ohm_incremental_mono_partitions
+        && tcx.sess.opts.incremental.is_some()
+        && !tcx.sess.opts.unstable_opts.profile_closures
+    {
+        if let Some(items) = tcx.static_initializer_items(def_id) {
+            used_items.extend(items.iter().copied());
         }
+    } else {
+        let _ = visit_static_initializer(tcx, def_id, &mut used_items);
     }
 
     if tcx.needs_thread_local_shim(def_id) {
@@ -1968,5 +1998,6 @@ pub(crate) fn collect_crate_mono_items<'tcx>(
 pub(crate) fn provide(providers: &mut Providers) {
     providers.hooks.should_codegen_locally = should_codegen_locally;
     providers.queries.collect_mono_item_roots = collect_mono_item_roots;
+    providers.queries.static_initializer_items = static_initializer_items;
     providers.queries.items_of_instance = items_of_instance;
 }

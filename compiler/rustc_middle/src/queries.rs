@@ -3053,6 +3053,12 @@ rustc_queries! {
         desc { "monomorphization-time checking" }
     }
 
+    /// The collector needs the outgoing references, whereas codegen needs the bytes too.
+    query static_initializer_items(key: DefId) -> Option<&'tcx [Spanned<MonoItem<'tcx>>]> {
+        desc { "collecting items referenced by the initializer of static {}",
+            tcx.def_path_str(key) }
+    }
+
     query items_of_instance(key: (ty::Instance<'tcx>, CollectionMode)) -> Result<(&'tcx [Spanned<MonoItem<'tcx>>], &'tcx [Spanned<MonoItem<'tcx>>]), NormalizationErrorInMono> {
         desc { "collecting items used by `{}`", key.0 }
         cache_on_disk
