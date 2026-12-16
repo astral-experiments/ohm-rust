@@ -855,6 +855,14 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         }
     }
 
+    fn observe_direct_tag(&mut self, value: &'ll Value, scalar: abi::Scalar) {
+        let hint = crate::abi::scalar_range_hint(self.cx, scalar);
+        let exact = scalar.valid_range(self.cx);
+        if hint != exact {
+            self.assume_integer_range(value, self.val_ty(value), exact);
+        }
+    }
+
     fn range_metadata(&mut self, load: &'ll Value, range: WrappingRange) {
         if self.cx.sess().opts.optimize == OptLevel::No {
             // Don't emit metadata we're not going to use

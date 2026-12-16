@@ -4,25 +4,25 @@
 // keep its LLVM hints when the upstream crate adds a variant.
 use run_make_support::{rfs, run, rustc};
 
-fn check(revision: &str, relink: bool, latest: &str, upper: u8) {
-    let compiler = || {
-        let mut cmd = rustc();
-        cmd.edition("2024")
-            .args(["-Zpublic-api-hash", "-Zincremental-verify-ich", "-Clto=off"])
-            .opt_level("1")
-            .debuginfo("line-tables-only")
-            .codegen_units(1)
-            .incremental("incr");
-        if relink {
-            cmd.arg("-Zohm-check-relink-inputs");
-        }
-        cmd
-    };
+fn compiler(relink: bool) -> run_make_support::Rustc {
+    let mut cmd = rustc();
+    cmd.edition("2024")
+        .args(["-Zpublic-api-hash", "-Zincremental-verify-ich", "-Clto=off"])
+        .opt_level("1")
+        .debuginfo("line-tables-only")
+        .codegen_units(1)
+        .incremental("incr");
+    if relink {
+        cmd.arg("-Zohm-check-relink-inputs");
+    }
+    cmd
+}
 
-    let mut upstream = compiler();
+fn check(revision: &str, relink: bool, latest: &str, upper: u8) {
+    let mut upstream = compiler(relink);
     upstream.cfg(revision);
     upstream.input("variants.rs").crate_type("rlib").run();
-    let mut downstream = compiler();
+    let mut downstream = compiler(relink);
     downstream.input("down.rs").extern_("variants", "libvariants.rlib").emit("link,llvm-ir").run();
     assert_eq!(run("down").stdout_utf8().trim(), latest);
 
@@ -43,4 +43,16 @@ fn main() {
     check("added", true, "33", 36);
     check("crossed", true, "36", 40);
     check("added", false, "33", 34);
+
+    // Use the last upstream rlib, built without relink. A numeric use must
+    // still get the exact range, even when the ABI hint is widened locally.
+    compiler(true)
+        .input("index.rs")
+        .extern_("variants", "libvariants.rlib")
+        .crate_type("rlib")
+        .emit("llvm-ir")
+        .run();
+    let ir = rfs::read_to_string("index.ll");
+    assert!(ir.contains("@lookup("));
+    assert!(!ir.contains("panic_bounds_check"), "{ir}");
 }
