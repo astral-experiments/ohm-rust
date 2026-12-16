@@ -254,6 +254,7 @@ struct SharedState<'tcx> {
     mentioned: Lock<UnordSet<MonoItem<'tcx>>>,
     /// Which items are being used where, for better errors.
     usage_map: Lock<UsageMap<'tcx>>,
+    paths: crate::mono_paths::Recorder,
 }
 
 pub(crate) struct UsageMap<'tcx> {
@@ -340,6 +341,7 @@ fn collect_items_root<'tcx>(
     starting_item: Spanned<MonoItem<'tcx>>,
     state: &SharedState<'tcx>,
     recursion_limit: Limit,
+    ordinal: usize,
 ) {
     if !state.visited.lock().insert(starting_item.node) {
         // We've been here already, no need to search again.
@@ -353,6 +355,7 @@ fn collect_items_root<'tcx>(
         &mut recursion_depths,
         recursion_limit,
         CollectionMode::UsedItems,
+        (Some(crate::mono_paths::ROOT), ordinal),
     );
 }
 
@@ -369,6 +372,7 @@ fn collect_items_rec<'tcx>(
     recursion_depths: &mut DefIdMap<usize>,
     recursion_limit: Limit,
     mode: CollectionMode,
+    path: (Option<u32>, usize),
 ) {
     let recursion_depth_reset;
 
@@ -403,41 +407,13 @@ fn collect_items_rec<'tcx>(
     let (used, mentioned) = match starting_item.node {
         MonoItem::Static(def_id) => {
             recursion_depth_reset = None;
-            let mut used_items = MonoItems::new();
-
-            // Statics always get evaluated (which is possible because they can't be generic), so for
-            // `MentionedItems` collection there's nothing to do here.
-            if mode == CollectionMode::UsedItems {
-                let instance = Instance::mono(tcx, def_id);
-
-                // Sanity check whether this ended up being collected accidentally
-                debug_assert!(tcx.should_codegen_locally(instance));
-
-                let DefKind::Static { nested, .. } = tcx.def_kind(def_id) else { bug!() };
-                // Nested statics have no type.
-                if !nested {
-                    let ty = instance.ty(tcx, ty::TypingEnv::fully_monomorphized());
-                    visit_drop_use(tcx, ty, true, starting_item.span, &mut used_items);
-                }
-
-                if let Ok(alloc) = tcx.eval_static_initializer(def_id) {
-                    for &prov in alloc.inner().provenance().ptrs().values() {
-                        collect_alloc(tcx, prov.alloc_id(), &mut used_items);
-                    }
-                }
-
-                if tcx.needs_thread_local_shim(def_id) {
-                    used_items.push(respan(
-                        starting_item.span,
-                        MonoItem::Fn(Instance {
-                            def: InstanceKind::Shim(ShimKind::ThreadLocal(def_id)),
-                            args: GenericArgs::empty(),
-                        }),
-                    ));
-                }
-            }
-
-            (&*tcx.arena.alloc_from_iter(used_items), &[][..])
+            // Statics always get evaluated, so mentioned collection has nothing to do.
+            let used = if mode == CollectionMode::UsedItems {
+                used_by_static(tcx, def_id, starting_item.span)
+            } else {
+                &[]
+            };
+            (used, &[][..])
         }
         MonoItem::Fn(instance) => {
             // Sanity check whether this ended up being collected accidentally
@@ -557,6 +533,7 @@ fn collect_items_rec<'tcx>(
         state.usage_map.lock().record_used(starting_item.node, used);
     }
 
+    let parent = state.paths.record(tcx, starting_item.node, mode, path.0, path.1);
     // Mark used items before filtering mentioned items. Release the locks
     // before recursing, preserving the order and first span of each edge.
     let mut pending = Vec::new();
@@ -564,9 +541,9 @@ fn collect_items_rec<'tcx>(
     {
         let mut visited = OnceCell::default();
         if mode == CollectionMode::UsedItems {
-            for item in used {
+            for (index, item) in used.iter().enumerate() {
                 if visited.get_mut_or_init(|| state.visited.lock()).insert(item.node) {
-                    pending.push(item);
+                    pending.push(index);
                 }
             }
         } else {
@@ -574,27 +551,72 @@ fn collect_items_rec<'tcx>(
         }
         used_len = pending.len();
         let mut seen = OnceCell::default();
-        for item in mentioned {
+        for (index, item) in mentioned.iter().enumerate() {
             if !visited.get_or_init(|| state.visited.lock()).contains(&item.node)
                 && seen.get_mut_or_init(|| state.mentioned.lock()).insert(item.node)
             {
-                pending.push(item);
+                pending.push(index);
             }
         }
     }
 
-    let (used, mentioned) = pending.split_at(used_len);
-    for (items, mode) in
-        [(used, CollectionMode::UsedItems), (mentioned, CollectionMode::MentionedItems)]
-    {
-        for &&item in items {
-            collect_items_rec(tcx, item, state, recursion_depths, recursion_limit, mode);
+    let (used_indices, mentioned_indices) = pending.split_at(used_len);
+    for (items, indices, mode) in [
+        (used, used_indices, CollectionMode::UsedItems),
+        (mentioned, mentioned_indices, CollectionMode::MentionedItems),
+    ] {
+        for &index in indices {
+            collect_items_rec(
+                tcx,
+                items[index],
+                state,
+                recursion_depths,
+                recursion_limit,
+                mode,
+                (parent, index),
+            );
         }
     }
 
     if let Some((def_id, depth)) = recursion_depth_reset {
         recursion_depths.insert(def_id, depth);
     }
+}
+
+pub(super) fn used_by_static<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    span: Span,
+) -> &'tcx [Spanned<MonoItem<'tcx>>] {
+    let mut used_items = MonoItems::new();
+    let instance = Instance::mono(tcx, def_id);
+
+    // Sanity check whether this ended up being collected accidentally
+    debug_assert!(tcx.should_codegen_locally(instance));
+
+    let DefKind::Static { nested, .. } = tcx.def_kind(def_id) else { bug!() };
+    // Nested statics have no type.
+    if !nested {
+        let ty = instance.ty(tcx, ty::TypingEnv::fully_monomorphized());
+        visit_drop_use(tcx, ty, true, span, &mut used_items);
+    }
+
+    if let Ok(alloc) = tcx.eval_static_initializer(def_id) {
+        for &prov in alloc.inner().provenance().ptrs().values() {
+            collect_alloc(tcx, prov.alloc_id(), &mut used_items);
+        }
+    }
+
+    if tcx.needs_thread_local_shim(def_id) {
+        used_items.push(respan(
+            span,
+            MonoItem::Fn(Instance {
+                def: InstanceKind::Shim(ShimKind::ThreadLocal(def_id)),
+                args: GenericArgs::empty(),
+            }),
+        ));
+    }
+    tcx.arena.alloc_from_iter(used_items)
 }
 
 // Check whether we can normalize every type in the instantiated MIR body.
@@ -1912,14 +1934,16 @@ pub(crate) fn collect_crate_mono_items<'tcx>(
         visited: Lock::new(UnordSet::default()),
         mentioned: Lock::new(UnordSet::default()),
         usage_map: Lock::new(UsageMap::new()),
+        paths: crate::mono_paths::Recorder::new(tcx),
     };
     let recursion_limit = tcx.recursion_limit();
 
     tcx.sess.time("monomorphization_collector_graph_walk", || {
-        par_for_each_in(roots, |root| {
-            collect_items_root(tcx, dummy_spanned(**root), &state, recursion_limit);
+        par_for_each_in(roots.iter().enumerate(), |(index, root)| {
+            collect_items_root(tcx, dummy_spanned(**root), &state, recursion_limit, *index);
         });
     });
+    state.paths.save(tcx);
 
     // The set of MonoItems was created in an inherently indeterministic order because
     // of parallelism. We sort it here to ensure that the output is deterministic.

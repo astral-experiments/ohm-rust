@@ -23,6 +23,7 @@ mod collector;
 mod diagnostics;
 mod graph_checks;
 mod mono_checks;
+mod mono_paths;
 mod offload;
 mod partitioning;
 mod util;
