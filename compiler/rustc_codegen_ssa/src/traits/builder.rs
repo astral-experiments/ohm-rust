@@ -283,6 +283,10 @@ pub trait BuilderMethods<'a, 'tcx>:
         dest: PlaceRef<'tcx, Self::Value>,
     );
 
+    /// Reestablish any range information deferred until the discriminant is read.
+    /// Reading an out-of-range direct tag is UB (see the discriminant interpreter).
+    fn observe_direct_tag(&mut self, _value: Self::Value, _scalar: Scalar) {}
+
     /// Emits an `assume` that the integer value `imm` of type `ty` is contained in `range`.
     ///
     /// This *always* emits the assumption, so you probably want to check the

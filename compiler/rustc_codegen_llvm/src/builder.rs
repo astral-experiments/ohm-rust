@@ -766,7 +766,8 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             match scalar.primitive() {
                 abi::Primitive::Int(..) => {
                     if !scalar.is_always_valid(bx) {
-                        bx.range_metadata(load, scalar.valid_range(bx));
+                        let range = crate::abi::scalar_range_hint(bx.cx, scalar);
+                        bx.range_metadata(load, range);
                     }
                 }
                 abi::Primitive::Pointer(_) => {
@@ -851,6 +852,14 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             self.write_operand_repeatedly_unoptimized(cg_elem, count, dest);
         } else {
             self.write_operand_repeatedly_optimized(cg_elem, count, dest);
+        }
+    }
+
+    fn observe_direct_tag(&mut self, value: &'ll Value, scalar: abi::Scalar) {
+        let hint = crate::abi::scalar_range_hint(self.cx, scalar);
+        let exact = scalar.valid_range(self.cx);
+        if hint != exact {
+            self.assume_integer_range(value, self.val_ty(value), exact);
         }
     }
 
