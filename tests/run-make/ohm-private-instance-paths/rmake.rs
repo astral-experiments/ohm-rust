@@ -58,7 +58,44 @@ fn changed_size() {
     }
 }
 
+fn static_initializer() {
+    for (text, collect, value) in [
+        ("a", true, 1),
+        ("longer", false, 1),
+        ("+new", true, 2),
+        ("+changed", false, 2),
+        ("a", true, 1),
+    ] {
+        rfs::write("text", text);
+        let stderr = rustc()
+            .input("initializer.rs")
+            .incremental("static")
+            .arg("-Zohm-incremental-mono-partitions")
+            .arg("-Zincremental-verify-ich")
+            .arg("-Ztime-passes")
+            .run()
+            .stderr_utf8();
+        assert_eq!(stderr.contains("monomorphization_collector"), collect, "{text}: {stderr}");
+        run("initializer").assert_stdout_equals(format!("{text} {value}\n"));
+    }
+
+    // Newly failing static initializers must diagnose like a clean build.
+    rfs::write("text", "");
+    let fail = |dir: &str| {
+        rustc()
+            .input("initializer.rs")
+            .incremental(dir)
+            .arg("-Zohm-incremental-mono-partitions")
+            .run_fail()
+            .stderr_utf8()
+    };
+    let clean = fail("static_clean");
+    assert!(clean.contains("error[E0080]"));
+    assert_eq!(fail("static"), clean);
+}
+
 fn main() {
+    static_initializer();
     compile("original", true, 7);
     compile("swap", false, 248);
     compile("original", false, 7);

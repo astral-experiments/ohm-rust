@@ -191,6 +191,7 @@ impl_erasable_for_types_with_no_type_params! {
     (usize, bool),
     Fingerprint,
     Option<&'_ OsStr>,
+    Option<&'_ [Spanned<MonoItem<'_>>]>,
     Option<&'_ [rustc_hir::PreciseCapturingArgKind<rustc_span::Symbol, rustc_span::Symbol>]>,
     Option<&'_ [rustc_span::MultiByteChar]>,
     Option<(&'_ ty::FieldDef, rustc_span::SyntaxContext)>,
