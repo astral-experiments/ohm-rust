@@ -133,8 +133,20 @@ fn main() {
         }
     "#,
     );
+    // Distinct callers specialize the same function with their own closures.
+    // Editing one caller should not invalidate all of the specializations.
+    source.push_str("#[inline(never)] fn invoke<F: Fn(u64) -> u64>(f: F, mut x: u64) -> u64 {");
+    source.push_str(&"x = x.wrapping_mul(257).wrapping_add(3);\n".repeat(96));
+    source.push_str("f(x) }\npub mod callers {\n");
+    for i in 0..64 {
+        writeln!(source, "pub fn call{i}() -> u64 {{ super::invoke(|x| x, {i}) }}").unwrap();
+    }
+    source.push_str("}\n");
     rfs::write("fixture.rs", source);
     let groups = compile("groups", &[]);
+    let callbacks = groups.iter().filter(|(name, _)| name.starts_with("invoke::<"));
+    assert_eq!(callbacks.clone().count(), 64);
+    assert!(callbacks.map(|(_, unit)| unit).collect::<BTreeSet<_>>().len() > 1);
     let root = &groups["<Wrapper as std::ops::Drop>::drop"];
     assert_eq!(root, &groups["<Child as std::ops::Drop>::drop"]);
     assert_ne!(root, &groups["<big::Owner1 as std::ops::Drop>::drop"]);
