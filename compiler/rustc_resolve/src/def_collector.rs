@@ -77,18 +77,33 @@ impl<'a, 'ra, 'tcx> DefCollector<'a, 'ra, 'tcx> {
         self.invocation_parent.preceding_source_item = preceding;
     }
 
-    /// Select an impl's slot before type resolution, using its header as written.
-    /// The expansion and syntax context checks exclude macro-generated items,
-    /// including tokens with a call-site span from a procedural macro.
+    /// Group impls before type resolution. Use source syntax where available
+    /// and only the final path identifiers for macro expansions.
     fn written_impl_slot(&self, item: &Item) -> Option<DefPathSlot> {
         let ItemKind::Impl(imp) = &item.kind else { return None };
         let opts = &self.r.tcx.sess.opts;
-        if !opts.unstable_opts.ohm_incremental_mono_partitions
-            || opts.incremental.is_none()
-            || self.parent_scope.expansion != LocalExpnId::ROOT
-            || item.span.is_dummy()
-            || !item.span.ctxt().is_root()
-        {
+        if !opts.unstable_opts.ohm_incremental_mono_partitions || opts.incremental.is_none() {
+            return None;
+        }
+
+        if self.parent_scope.expansion != LocalExpnId::ROOT {
+            // Adding a derive can otherwise renumber unrelated generated impls
+            // and all the LLVM symbols containing their paths. Avoid printing
+            // expanded syntax, which need not correspond to source text.
+            let TyKind::Path(None, path) = &imp.self_ty.kind else { return None };
+            let receiver = path.segments.last()?.ident.name;
+            let trait_name = match &imp.of_trait {
+                Some(t) => Some(t.trait_ref.path.segments.last()?.ident.name),
+                None => None,
+            };
+            // Use a prefix that cannot start a written type. Equal names and
+            // hash collisions still get distinct disambiguators as usual.
+            return Some(DefPathSlot::written_impl(
+                &format!("#expanded:{receiver}"),
+                trait_name.as_ref().map(|name| name.as_str()),
+            ));
+        }
+        if item.span.is_dummy() || !item.span.ctxt().is_root() {
             return None;
         }
 

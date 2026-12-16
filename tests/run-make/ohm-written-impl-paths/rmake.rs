@@ -1,4 +1,4 @@
-// Inserting or removing unrelated source impls should leave existing v0
+// Inserting or removing unrelated impls should leave existing v0
 // symbols stable when compiling incremental units with Ohm.
 
 use std::collections::BTreeSet;
@@ -39,6 +39,15 @@ fn main() {
     );
     for (incremental, ohm) in [(true, true), (true, false), (false, true)] {
         let before = compile(&original, incremental, ohm);
+        // A derive produces an impl in the same module as generate!(). Only
+        // the generated method used to be renumbered by this insertion.
+        let derived = original.replace("// earlier impls", "#[derive(Clone)] pub struct Added;");
+        let with_derive = compile(&derived, incremental, ohm);
+        if incremental && ohm {
+            assert_eq!(before, with_derive);
+        } else {
+            assert_eq!(before.intersection(&with_derive).count(), 3);
+        }
         let after = compile(&edited, incremental, ohm);
         assert_eq!(before.len(), 4);
         assert_eq!(after.len(), 5);
