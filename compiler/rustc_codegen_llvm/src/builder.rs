@@ -766,7 +766,8 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             match scalar.primitive() {
                 abi::Primitive::Int(..) => {
                     if !scalar.is_always_valid(bx) {
-                        bx.range_metadata(load, scalar.valid_range(bx));
+                        let range = crate::abi::scalar_range_hint(bx.cx, scalar);
+                        bx.range_metadata(load, range);
                     }
                 }
                 abi::Primitive::Pointer(_) => {

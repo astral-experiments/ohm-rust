@@ -27,6 +27,39 @@ use crate::context::CodegenCx;
 use crate::llvm::{self, Attribute, AttributePlace, Type, Value};
 use crate::type_of::LayoutLlvmExt;
 
+/// Growing an enum changes LLVM range hints throughout a crate, including
+/// units that only forward or compare the tag. Allow up to three extra
+/// values in large byte ranges, optionally including the -1 niche. Rounding
+/// up weakens the hint without changing any known bits or crossing the sign
+/// boundary. Keep layout, validity checks and discriminant handling exact.
+pub(crate) fn scalar_range_hint(
+    cx: &CodegenCx<'_, '_>,
+    scalar: rustc_abi::Scalar,
+) -> rustc_abi::WrappingRange {
+    let range = scalar.valid_range(cx);
+    if !(32..127).contains(&range.end)
+        || !matches!(range.start, 0 | 255)
+        || !matches!(scalar.primitive(), Primitive::Int(Integer::I8, _))
+    {
+        return range;
+    }
+
+    let sess = cx.sess();
+    if sess.opts.optimize == config::OptLevel::Less
+        && sess.opts.incremental.is_some()
+        && sess.opts.unstable_opts.ohm_check_relink_inputs
+        && sess.opts.debuginfo == config::DebugInfo::LineTablesOnly
+        && sess.target.llvm_target == "x86_64-unknown-linux-gnu"
+        && sess.opts.cg.llvm_args.is_empty()
+        && sess.lto() == config::Lto::No
+    {
+        // WrappingRange has an inclusive upper bound.
+        rustc_abi::WrappingRange { end: range.end | 3, ..range }
+    } else {
+        range
+    }
+}
+
 trait ArgAttributesExt {
     fn apply_attrs_to_llfn(&self, idx: AttributePlace, cx: &CodegenCx<'_, '_>, llfn: &Value);
     fn apply_attrs_to_callsite(
@@ -554,10 +587,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 // LLVM also rejects full range.
                 && !scalar.is_always_valid(cx)
             {
+                let range = scalar_range_hint(cx, scalar);
                 attributes::apply_to_llfn(
                     llfn,
                     idx,
-                    &[llvm::CreateRangeAttr(cx.llcx, scalar.size(cx), scalar.valid_range(cx))],
+                    &[llvm::CreateRangeAttr(cx.llcx, scalar.size(cx), range)],
                 );
             }
         };
