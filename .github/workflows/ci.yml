@@ -396,6 +396,7 @@ jobs:
             tests/run-make/ohm-split-large-cgus
             tests/run-make/ohm-incremental-linkage
             tests/run-make/ohm-optimized-split-owners
+            tests/run-make/ohm-split-static-data
             tests/run-make/ohm-macro-helper-cgus
             tests/run-make/ohm-cgu-version-stability
             tests/run-make/test-harness-exact-filter

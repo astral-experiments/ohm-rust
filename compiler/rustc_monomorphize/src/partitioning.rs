@@ -560,8 +560,67 @@ fn split_large_codegen_units<'tcx>(
     }
     if clustered && budget > codegen_units.len() {
         split_closure_families(cx, codegen_units, budget);
+        split_static_data(cx, codegen_units, budget);
     }
     codegen_units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+}
+
+/// Keep edits to data from invalidating a large unit's code. For example,
+/// a registry can define many static descriptors alongside the functions that
+/// register or use them. If other units also use a descriptor, we already pay
+/// for an external symbol. Moving a descriptor without any outgoing edges
+/// neither pulls in private copies nor exposes symbols used by its initializer.
+fn split_static_data<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    units: &mut Vec<CodegenUnit<'tcx>>,
+    budget: usize,
+) {
+    const MIN_STATICS: usize = 64;
+    const MIN_CODE: usize = TARGET_SIZE / 4;
+
+    let mut records = Vec::new();
+    for index in 0..units.len() {
+        if units.len() >= budget {
+            break;
+        }
+        let source = &mut units[index];
+        if source.items().len() <= MIN_STATICS || source.size_estimate() < MIN_CODE {
+            continue;
+        }
+
+        records.clear();
+        for &item in source.items().keys() {
+            if matches!(item, MonoItem::Static(_))
+                && cx.usage_map.used_items(item).len() == 0
+                && cx.usage_map.get_user_items(item).iter().any(|u| !source.items().contains_key(u))
+            {
+                records.push(item);
+            }
+        }
+        if records.len() < MIN_STATICS || !can_split_codegen_unit(source) {
+            continue;
+        }
+        let code_size = source
+            .items()
+            .iter()
+            .filter(|(item, _)| matches!(item, MonoItem::Fn(_)))
+            .map(|(_, data)| data.size_estimate)
+            .sum::<usize>();
+        if code_size < MIN_CODE {
+            continue;
+        }
+
+        let name = format!("{}.ohm_data", source.name());
+        let key = Symbol::intern(&format!("{}.ohm_data", source.partition_key()));
+        let mut data = new_split_codegen_unit(cx.tcx, &name, key);
+        for &item in &records {
+            let entry = source.items_mut().swap_remove(&item).unwrap();
+            data.items_mut().insert(item, entry);
+        }
+        source.compute_size_estimate();
+        data.compute_size_estimate();
+        units.push(data);
+    }
 }
 
 /// One generic impl can dominate its owner bucket when many callers supply
