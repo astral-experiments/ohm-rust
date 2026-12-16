@@ -558,7 +558,75 @@ fn split_large_codegen_units<'tcx>(
             split_shim_components(cx, codegen_units, index, slots);
         }
     }
+    if clustered && budget > codegen_units.len() {
+        split_closure_families(cx, codegen_units, budget);
+    }
     codegen_units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+}
+
+/// One generic impl can dominate its owner bucket when many callers supply
+/// distinct closures. Split disconnected groups by the enclosing caller.
+fn split_closure_families<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    units: &mut Vec<CodegenUnit<'tcx>>,
+    budget: usize,
+) {
+    const MIN_CLOSURES: usize = 64;
+    units.sort_by(|a, b| a.partition_key().as_str().cmp(b.partition_key().as_str()));
+    for index in (0..units.len()).rev() {
+        if units.len() >= budget {
+            break;
+        }
+        let source = &units[index];
+        if source.items().len() < MIN_CLOSURES || source.size_estimate() < TARGET_SIZE / 2 {
+            continue;
+        }
+        let closure = |item| {
+            let MonoItem::Fn(instance) = item else {
+                return None;
+            };
+            let InstanceKind::Item(id) = instance.def else {
+                return None;
+            };
+            if !id.is_local() {
+                return None;
+            }
+            instance.args.iter().take(8).find_map(|arg| {
+                let ty::GenericArgKind::Type(t) = arg.kind() else {
+                    return None;
+                };
+                match *t.kind() {
+                    ty::Closure(id, _) | ty::CoroutineClosure(id, _) if id.is_local() => Some(id),
+                    _ => None,
+                }
+            })
+        };
+        let count = source
+            .items()
+            .iter()
+            .filter(|(item, data)| !data.inlined && closure(**item).is_some())
+            .take(MIN_CLOSURES)
+            .count();
+        if count < MIN_CLOSURES || !can_split_codegen_unit(source) {
+            continue;
+        }
+        let roots = component_roots(cx, source);
+        let mut anchors = vec![None; source.items().len()];
+        for &(component, item, _) in &roots {
+            if let Some(mut owner) = closure(item) {
+                while cx.tcx.def_kind(owner) == DefKind::Closure {
+                    owner = cx.tcx.parent(owner);
+                }
+                let hash = family_hash(cx.tcx, owner);
+                anchors[component] =
+                    Some(anchors[component].map_or(hash, |old| cmp::min(old, hash)));
+            }
+        }
+        let extra = (budget - units.len()).min(4);
+        split_components(cx, units, index, roots, "closures", |id| {
+            anchors[id].map_or(0, |hash| 1 + hash as usize % extra)
+        });
+    }
 }
 
 /// Ordinary placement keeps many upstream specializations in their defining
