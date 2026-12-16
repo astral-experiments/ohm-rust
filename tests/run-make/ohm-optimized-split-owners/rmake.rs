@@ -119,6 +119,18 @@ fn main() {
         }
         #[inline]
         fn release() { drop(Child); }
+        pub struct Standalone;
+        impl Drop for Standalone {
+            fn drop(&mut self) { std::hint::black_box(()); }
+        }
+        pub fn run() {
+            struct Nested;
+            impl Drop for Nested {
+                fn drop(&mut self) { std::hint::black_box(()); }
+            }
+            drop(Standalone);
+            drop(Nested);
+        }
     "#,
     );
     rfs::write("fixture.rs", source);
@@ -126,6 +138,11 @@ fn main() {
     let root = &groups["<Wrapper as std::ops::Drop>::drop"];
     assert_eq!(root, &groups["<Child as std::ops::Drop>::drop"]);
     assert_ne!(root, &groups["<big::Owner1 as std::ops::Drop>::drop"]);
+    // These independent destructors have the same size. Changing the nested
+    // type shouldn't invalidate the unit containing the module-level type.
+    let nested = &groups["<run::Nested as std::ops::Drop>::drop"];
+    assert_ne!(nested, &groups["<Standalone as std::ops::Drop>::drop"]);
+    assert_eq!(nested, &groups["std::ptr::drop_glue::<run::Nested> - shim(Some(run::Nested))"]);
 
     // This crate fits within the ordinary budget. Two disconnected instances
     // share a local type, one nested inside an upstream container. Only the
