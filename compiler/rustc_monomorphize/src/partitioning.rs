@@ -170,7 +170,11 @@ where
 
     // Place all mono items into a codegen unit. `place_mono_items` is
     // responsible for initializing the CGU size estimates.
-    let PlacedMonoItems { mut codegen_units, internalization_candidates, .. } = {
+    let PlacedMonoItems {
+        mut codegen_units,
+        internalization_candidates,
+        requires_ordinary_placement,
+    } = {
         let _prof_timer = tcx.prof.generic_activity("cgu_partitioning_place_items");
         // Measure the ordinary placement first. Moving upstream instances to local
         // types can itself change the number and size of the units we would split.
@@ -205,6 +209,12 @@ where
     {
         let _prof_timer = tcx.prof.generic_activity("cgu_partitioning_split_large_cgus");
         split_large_codegen_units(cx, &mut codegen_units);
+        if tcx.sess.ohm_group_incremental_instances()
+            && !cx.group_instances
+            && !requires_ordinary_placement
+        {
+            split_argument_families(cx, &mut codegen_units);
+        }
         debug_dump(tcx, "SPLIT", &codegen_units);
     }
 
@@ -551,17 +561,107 @@ fn split_large_codegen_units<'tcx>(
     codegen_units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
 }
 
-/// Separate disconnected groups of shims without cutting an internal call edge.
-/// Trace backwards from every root, uniting it with callers in the same unit.
-/// This reaches private copies only when they lead back to a root. Other private
-/// copies can appear in multiple shards without losing an inlining opportunity.
+/// Ordinary placement keeps many upstream specializations in their defining
+/// module. An edit introducing a new type can then invalidate unrelated
+/// specializations. Isolate disconnected families within larger units, using
+/// only slots left after ordinary placement, merging and splitting.
+fn split_argument_families<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    units: &mut Vec<CodegenUnit<'tcx>>,
+) {
+    const MIN_SIZE: usize = TARGET_SIZE / 2;
+    let budget = cx.tcx.sess.codegen_units().as_usize();
+    if !units.iter().any(|unit| unit.size_estimate() >= MIN_SIZE) {
+        return;
+    }
+
+    // Prefer a stable order if we exhaust the budget. Walking backwards
+    // means swap_remove never moves a unit still awaiting consideration.
+    units.sort_by(|a, b| a.partition_key().as_str().cmp(b.partition_key().as_str()));
+    let mut hashes = UnordMap::default();
+    for index in (0..units.len()).rev() {
+        if units.len() >= budget {
+            break;
+        }
+        let source = &units[index];
+        if source.size_estimate() < MIN_SIZE || !can_split_codegen_unit(source) {
+            continue;
+        }
+        let roots = component_roots(cx, source);
+        let mut anchors = vec![None; source.items().len()];
+        for &(id, item, _) in &roots {
+            if let Some(owner) = argument_family(item) {
+                let hash = *hashes.entry(owner).or_insert_with(|| {
+                    let mut hasher = StableHasher::new();
+                    cx.tcx.def_path(owner).to_string_no_crate_verbose().hash(&mut hasher);
+                    let hash: Fingerprint = hasher.finish();
+                    hash.to_smaller_hash().as_u64()
+                });
+                // Prefer a local type even when another root only names upstream
+                // types. The minimum is independent of root iteration order.
+                let key = (!owner.is_local(), hash);
+                anchors[id] = Some(anchors[id].map_or(key, |old| cmp::min(old, key)));
+            }
+        }
+        // Keep unanchored components together, and bound duplication of
+        // private copies by using at most three additional units.
+        let extra = (budget - units.len()).min(3);
+        split_components(cx, units, index, roots, "families", |id| {
+            anchors[id].map_or(0, |(_, hash)| 1 + hash as usize % extra)
+        });
+    }
+    units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+}
+
+/// Prefer a local ADT, closure or coroutine, including one inside a container.
+/// Otherwise use the first such argument from outside the definition's crate.
+/// This is a placement hint; avoid traversing arbitrarily complex types.
+fn argument_family(item: MonoItem<'_>) -> Option<DefId> {
+    let MonoItem::Fn(instance) = item else { return None };
+    let mut fallback = None;
+    for arg in instance.args.iter().flat_map(|arg| arg.walk()).take(24) {
+        let ty::GenericArgKind::Type(t) = arg.kind() else { continue };
+        let id = match *t.kind() {
+            ty::Adt(def, _) => def.did(),
+            ty::Closure(id, _) | ty::CoroutineClosure(id, _) | ty::Coroutine(id, _) => id,
+            _ => continue,
+        };
+        if id.is_local() {
+            return Some(id);
+        }
+        if id.krate != item.def_id().krate {
+            fallback.get_or_insert(id);
+        }
+    }
+    fallback
+}
+
 fn split_shim_components<'tcx>(
     cx: &PartitioningCx<'_, 'tcx>,
     units: &mut Vec<CodegenUnit<'tcx>>,
     index: usize,
     slots: usize,
 ) {
-    let source = &units[index];
+    // Similar-sized destructor trees often fold together. Bin by root count,
+    // independent of traversal order and the size of unrelated components.
+    let roots = component_roots(cx, &units[index]);
+    let mut counts = vec![0usize; units[index].items().len()];
+    for &(id, _, _) in &roots {
+        counts[id] += 1;
+    }
+    split_components(cx, units, index, roots, "shims", |id| {
+        (counts[id].ilog2() as usize).min(slots - 1)
+    });
+}
+
+/// Identify disconnected groups of roots without cutting an internal call edge.
+/// Trace backwards from every root, uniting it with callers in the same unit.
+/// This reaches private copies only when they lead back to a root. Other private
+/// copies can appear in multiple shards without losing an inlining opportunity.
+fn component_roots<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    source: &CodegenUnit<'tcx>,
+) -> Vec<(usize, MonoItem<'tcx>, MonoItemData)> {
     let items = source.items();
     let mut components = rustc_data_structures::union_find::UnionFind::<usize>::new(items.len());
     let mut seen = vec![false; items.len()];
@@ -583,40 +683,43 @@ fn split_shim_components<'tcx>(
         }
     }
 
-    // Similar-sized destructor trees often fold together. Bin by root count,
-    // independent of traversal order and the size of unrelated components.
-    let mut counts = vec![0usize; items.len()];
-    let mut roots = Vec::new();
-    for (i, (&item, &data)) in items.iter().enumerate() {
-        if !data.inlined {
-            let component = components.find(i);
-            counts[component] += 1;
-            roots.push((component, item, data));
-        }
-    }
-    let bucket_for = |id: usize| (counts[id].ilog2() as usize).min(slots - 1);
-    if let Some((first, _, _)) = roots.first()
-        && roots.iter().all(|(id, _, _)| bucket_for(*id) == bucket_for(*first))
-    {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, data))| !data.inlined)
+        .map(|(i, (&item, &data))| (components.find(i), item, data))
+        .collect()
+}
+
+fn split_components<'tcx>(
+    cx: &PartitioningCx<'_, 'tcx>,
+    units: &mut Vec<CodegenUnit<'tcx>>,
+    index: usize,
+    roots: Vec<(usize, MonoItem<'tcx>, MonoItemData)>,
+    label: &str,
+    bucket_for: impl Fn(usize) -> usize,
+) {
+    let Some((first, _, _)) = roots.first() else { return };
+    if roots.iter().all(|(id, _, _)| bucket_for(*id) == bucket_for(*first)) {
         return;
     }
+    let source = &units[index];
+    let items = source.items();
     let mut shards = FxIndexMap::default();
     for (component, item, data) in roots {
         let bucket = bucket_for(component);
         let shard = shards.entry(bucket).or_insert_with(|| {
-            let name = format!("{}-ohm-shims-{bucket}", source.name());
-            let key = Symbol::intern(&format!("{}-ohm-shims-{bucket}", source.partition_key()));
+            let name = format!("{}-ohm-{label}-{bucket}", source.name());
+            let key = Symbol::intern(&format!("{}-ohm-{label}-{bucket}", source.partition_key()));
             new_split_codegen_unit(cx.tcx, &name, key)
         });
         place_split_root(cx, shard, items, item, data);
     }
-    if shards.len() > 1 {
-        units.swap_remove(index);
-        units.extend(shards.into_values().map(|mut shard| {
-            shard.compute_size_estimate();
-            shard
-        }));
-    }
+    units.swap_remove(index);
+    units.extend(shards.into_values().map(|mut shard| {
+        shard.compute_size_estimate();
+        shard
+    }));
 }
 
 /// Follow a private chain of callers in this unit so a helper can still be
